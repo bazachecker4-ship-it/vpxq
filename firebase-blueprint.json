@@ -1,0 +1,251 @@
+{
+  "entities": {
+    "user": {
+      "title": "User",
+      "description": "System operator or authorized user profile",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 256 },
+        "role": { "type": "string", "enum": ["admin", "operator", "viewer"], "maxLength": 32 },
+        "displayName": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "email", "role", "createdAt"]
+    },
+    "source": {
+      "title": "Source",
+      "description": "Discovered or operator-configured public VPN configuration source",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 128 },
+        "url": { "type": "string", "maxLength": 1024, "pattern": "^https?://.+" },
+        "type": { "type": "string", "enum": ["github", "raw_url", "subscription", "git_repo", "rss"], "maxLength": 32 },
+        "status": { "type": "string", "enum": ["active", "inactive", "error", "pending"], "maxLength": 32 },
+        "totalNodes": { "type": "number" },
+        "workingNodes": { "type": "number" },
+        "quarantinedNodes": { "type": "number" },
+        "duplicateNodes": { "type": "number" },
+        "lastCheckedAt": { "type": "string", "maxLength": 64 },
+        "reputationScore": { "type": "number" },
+        "updateFrequencyHours": { "type": "number" },
+        "lastError": { "type": "string", "maxLength": 512 },
+        "notes": { "type": "string", "maxLength": 512 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "name", "url", "type", "status", "totalNodes", "workingNodes", "reputationScore", "createdAt"]
+    },
+    "sourceRun": {
+      "title": "SourceRun",
+      "description": "Immutable ingestion run history record for a source",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sourceId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sourceName": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["completed", "partial", "error"], "maxLength": 32 },
+        "detectedFormat": { "type": "string", "maxLength": 64 },
+        "bytesFetched": { "type": "number" },
+        "httpStatus": { "type": "number" },
+        "totalFound": { "type": "number" },
+        "importedCount": { "type": "number" },
+        "duplicateCount": { "type": "number" },
+        "quarantinedCount": { "type": "number" },
+        "errorMessage": { "type": "string", "maxLength": 512 },
+        "timestamp": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "sourceId", "status", "totalFound", "importedCount", "duplicateCount", "quarantinedCount", "timestamp"]
+    },
+    "node": {
+      "title": "Node",
+      "description": "Deduplicated VPN node metadata with honest verification stage (secrets masked in listing)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sourceId": { "type": "string", "maxLength": 128 },
+        "sourceIds": { "type": "array" },
+        "protocol": { "type": "string", "enum": ["vless", "vmess", "trojan", "shadowsocks", "socks5", "http", "wireguard", "hysteria2"], "maxLength": 32 },
+        "hostname": { "type": "string", "maxLength": 256 },
+        "port": { "type": "number" },
+        "label": { "type": "string", "maxLength": 160 },
+        "country": { "type": "string", "maxLength": 64 },
+        "countryCode": { "type": "string", "maxLength": 16 },
+        "geoConfidence": { "type": "string", "enum": ["verified", "inferred_label", "unknown"], "maxLength": 32 },
+        "configurationHash": { "type": "string", "maxLength": 128 },
+        "validationStatus": { "type": "string", "enum": ["valid", "quarantine", "invalid"], "maxLength": 32 },
+        "probeStatus": { "type": "string", "enum": ["untested", "reachable", "handshake_ok", "tunnel_ok", "offline"], "maxLength": 32 },
+        "latencyMs": { "type": "number" },
+        "stabilityScore": { "type": "number" },
+        "overallScore": { "type": "number" },
+        "configPreview": { "type": "string", "maxLength": 512 },
+        "lastChecked": { "type": "string", "maxLength": 64 },
+        "firstSeen": { "type": "string", "maxLength": 64 },
+        "lastSeen": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "sourceId", "protocol", "hostname", "port", "configurationHash", "validationStatus", "probeStatus", "firstSeen"]
+    },
+    "quarantineItem": {
+      "title": "QuarantineItem",
+      "description": "Malformed or unsupported configuration entry isolated from active node pool",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sourceId": { "type": "string", "maxLength": 128 },
+        "sourceName": { "type": "string", "maxLength": 128 },
+        "reason": { "type": "string", "maxLength": 256 },
+        "rawPreview": { "type": "string", "maxLength": 256 },
+        "detectedScheme": { "type": "string", "maxLength": 64 },
+        "timestamp": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "sourceId", "reason", "rawPreview", "timestamp"]
+    },
+    "agent": {
+      "title": "Agent",
+      "description": "Pipeline agent status and honest implementation level",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 128 },
+        "code": { "type": "string", "maxLength": 64 },
+        "description": { "type": "string", "maxLength": 512 },
+        "task": { "type": "string", "maxLength": 512 },
+        "status": { "type": "string", "enum": ["idle", "running", "completed", "error", "not_implemented"], "maxLength": 32 },
+        "lastRunAt": { "type": "string", "maxLength": 64 },
+        "processedCount": { "type": "number" },
+        "errorCount": { "type": "number" }
+      },
+      "required": ["id", "name", "code", "status", "processedCount", "errorCount"]
+    },
+    "profile": {
+      "title": "Profile",
+      "description": "Isolated family network or personal client profile",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 128 },
+        "subscriptionId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["active", "disabled"], "maxLength": 32 },
+        "deviceLimit": { "type": "number" },
+        "activeDevices": { "type": "number" },
+        "token": { "type": "string", "maxLength": 128 },
+        "clientFormat": { "type": "string", "enum": ["auto", "clash", "sing-box", "v2ray", "shadowrocket", "hiddify"], "maxLength": 64 },
+        "lastAccessedAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "userId", "subscriptionId", "name", "token", "status", "createdAt"]
+    },
+    "subscription": {
+      "title": "Subscription",
+      "description": "Dynamic aggregated subscription owned by a user",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 128 },
+        "token": { "type": "string", "maxLength": 128 },
+        "maxProfiles": { "type": "number" },
+        "activeProfilesCount": { "type": "number" },
+        "routingMode": { "type": "string", "enum": ["auto", "speed", "stability", "low_latency", "manual"], "maxLength": 32 },
+        "lastRefreshedAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "userId", "name", "token", "routingMode", "createdAt"]
+    },
+    "monitoringEvent": {
+      "title": "MonitoringEvent",
+      "description": "Append-only operational event log",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "type": { "type": "string", "enum": ["source", "node", "agent", "subscription", "security", "healing", "system"], "maxLength": 32 },
+        "severity": { "type": "string", "enum": ["info", "warning", "error", "critical"], "maxLength": 32 },
+        "message": { "type": "string", "maxLength": 512 },
+        "details": { "type": "string", "maxLength": 1024 },
+        "timestamp": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "type", "severity", "message", "timestamp"]
+    },
+    "auditLog": {
+      "title": "AuditLog",
+      "description": "Append-only administrative audit record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actor": { "type": "string", "maxLength": 128 },
+        "actorUid": { "type": "string", "maxLength": 128 },
+        "action": { "type": "string", "maxLength": 128 },
+        "target": { "type": "string", "maxLength": 256 },
+        "details": { "type": "string", "maxLength": 1024 },
+        "timestamp": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "actor", "action", "timestamp"]
+    },
+    "systemSettings": {
+      "title": "SystemSettings",
+      "description": "Platform global configuration and thresholds",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "autoHealEnabled": { "type": "boolean" },
+        "probeIntervalMinutes": { "type": "number" },
+        "maxNodesPerSubscription": { "type": "number" },
+        "maxFetchBytes": { "type": "number" },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "autoHealEnabled", "probeIntervalMinutes", "maxNodesPerSubscription", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": "user",
+      "description": "Application users and verified roles (admin role cannot be self-assigned)"
+    },
+    "/admins/{adminId}": {
+      "schema": "user",
+      "description": "Read-only admin roster managed outside client SDK"
+    },
+    "/sources/{sourceId}": {
+      "schema": "source",
+      "description": "Public VPN configuration sources (admin-write, authenticated-read)"
+    },
+    "/sourceRuns/{runId}": {
+      "schema": "sourceRun",
+      "description": "Immutable history of source collection and parsing runs"
+    },
+    "/nodes/{nodeId}": {
+      "schema": "node",
+      "description": "Deduplicated VPN nodes with masked config previews"
+    },
+    "/quarantineItems/{itemId}": {
+      "schema": "quarantineItem",
+      "description": "Malformed or unsupported entries quarantined by parsers"
+    },
+    "/agents/{agentId}": {
+      "schema": "agent",
+      "description": "Pipeline agent statuses and run counters"
+    },
+    "/profiles/{profileId}": {
+      "schema": "profile",
+      "description": "Isolated family/personal client profiles scoped to userId"
+    },
+    "/subscriptions/{subscriptionId}": {
+      "schema": "subscription",
+      "description": "User-scoped aggregated subscriptions"
+    },
+    "/monitoringEvents/{eventId}": {
+      "schema": "monitoringEvent",
+      "description": "Append-only system and pipeline telemetry events"
+    },
+    "/auditLogs/{logId}": {
+      "schema": "auditLog",
+      "description": "Append-only admin audit records"
+    },
+    "/systemSettings/{settingId}": {
+      "schema": "systemSettings",
+      "description": "Global platform configuration"
+    }
+  }
+}

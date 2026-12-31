@@ -1,0 +1,6 @@
+{
+  "name": "NEXUS VPN Intelligence",
+  "description": "Autonomous VPN node discovery, validation, ranking, and distribution platform styled as an interactive engineer's ballpoint notebook.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

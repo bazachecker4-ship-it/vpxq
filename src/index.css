@@ -1,0 +1,150 @@
+@import "tailwindcss";
+
+@layer utilities {
+  .font-handwriting {
+    font-family: 'Caveat', cursive;
+  }
+  .font-script {
+    font-family: 'Bad Script', cursive;
+  }
+  .font-notes {
+    font-family: 'Neucha', cursive;
+  }
+  .font-mono {
+    font-family: 'JetBrains Mono', monospace;
+  }
+  .font-digital {
+    font-family: 'Handjet', monospace;
+  }
+}
+
+:root {
+  --color-paper: #F4EBD8;
+  --color-blue-ink: #174A83;
+  --color-black-ink: #252525;
+  --color-red-ink: #C34438;
+  --color-orange: #E89A36;
+  --color-grid: #C8D5D9;
+  --color-green: #397A55;
+}
+
+body {
+  background-color: #F4EBD8;
+  color: #252525;
+  background-image: 
+    linear-gradient(to right, rgba(200, 213, 217, 0.55) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(200, 213, 217, 0.55) 1px, transparent 1px),
+    radial-gradient(ellipse at 15% 25%, rgba(225, 210, 180, 0.3) 0%, transparent 75%),
+    radial-gradient(ellipse at 85% 75%, rgba(215, 200, 170, 0.25) 0%, transparent 65%);
+  background-size: 24px 24px, 24px 24px, 100% 100%, 100% 100%;
+}
+
+/* Authentic handmade notebook card styling with organic imperfections */
+.notebook-card {
+  background-color: rgba(248, 243, 233, 0.97);
+  border: 1.5px solid rgba(23, 74, 131, 0.42);
+  box-shadow: 3px 4px 0px rgba(23, 74, 131, 0.12), 1px 2px 4px rgba(0,0,0,0.06);
+  border-radius: 255px 15px 225px 15px/15px 225px 15px 255px;
+  position: relative;
+  transition: transform 120ms ease;
+}
+
+.notebook-card:hover {
+  transform: translateY(-1px);
+}
+
+.notebook-card-dashed {
+  background-color: rgba(248, 243, 233, 0.97);
+  border: 1.5px dashed rgba(23, 74, 131, 0.48);
+  box-shadow: 2px 3px 0px rgba(23, 74, 131, 0.08);
+  border-radius: 255px 15px 225px 15px/15px 225px 15px 255px;
+}
+
+.pen-underline {
+  background-image: linear-gradient(120deg, rgba(232, 154, 54, 0.35) 0%, rgba(232, 154, 54, 0.45) 100%);
+  background-repeat: no-repeat;
+  background-size: 100% 35%;
+  background-position: 0 88%;
+}
+
+.red-stamp {
+  border: 1.5px solid #C34438;
+  color: #C34438;
+  transform: rotate(-1.5deg);
+  letter-spacing: 0.05em;
+  font-family: 'Handjet', monospace;
+  font-weight: 700;
+}
+
+.blue-stamp {
+  border: 1.5px solid #174A83;
+  color: #174A83;
+  font-family: 'Handjet', monospace;
+  font-weight: 700;
+}
+
+.green-stamp {
+  border: 1.5px solid #397A55;
+  color: #397A55;
+  font-family: 'Handjet', monospace;
+  font-weight: 700;
+}
+
+/* Custom scrollbars like drawn lines */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: rgba(200, 213, 217, 0.2);
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(23, 74, 131, 0.3);
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(23, 74, 131, 0.6);
+}
+
+h1, h2, h3 {
+  text-wrap: balance;
+}
+
+:focus-visible {
+  outline: 2px solid #174A83;
+  outline-offset: 2px;
+}
+
+@keyframes toastSlideIn {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.toast-enter {
+  animation: toastSlideIn 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* Telegram Mini App & mobile safe-area helpers */
+.pb-safe-bottom {
+  padding-bottom: max(env(safe-area-inset-bottom, 0px), var(--tg-safe-area-inset-bottom, 0px));
+}
+
+.tg-viewport-root {
+  min-height: var(--tg-viewport-stable-height, 100vh);
+}
+
+

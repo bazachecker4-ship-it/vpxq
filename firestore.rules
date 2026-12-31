@@ -1,0 +1,363 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default-Deny Catch-All)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Hardened Global Primitives ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isAdmin() {
+      return isEmailVerified() && (
+        request.auth.token.email == 'bazachecker@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isOptString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isOptNumber(data, key, minVal, maxVal) {
+      return !(key in data) || (data[key] is number && data[key] >= minVal && data[key] <= maxVal);
+    }
+
+    // --- Validation Blueprints (Strict Keys, Types, Bounds) ---
+    function isValidUser(data) {
+      return data.keys().hasAll(['id', 'email', 'role', 'createdAt']) &&
+             data.keys().hasOnly(['id', 'email', 'role', 'displayName', 'createdAt', 'updatedAt']) &&
+             isValidId(data.id) &&
+             data.email is string && data.email.size() > 0 && data.email.size() <= 256 &&
+             data.role in ['admin', 'operator', 'viewer'] &&
+             data.createdAt is string && data.createdAt.size() <= 64 &&
+             isOptString(data, 'displayName', 128) &&
+             isOptString(data, 'updatedAt', 64);
+    }
+
+    function isValidSource(data) {
+      return data.keys().hasAll(['id', 'name', 'url', 'type', 'status', 'totalNodes', 'workingNodes', 'reputationScore', 'createdAt']) &&
+             data.keys().hasOnly(['id', 'name', 'url', 'type', 'status', 'totalNodes', 'workingNodes', 'quarantinedNodes', 'duplicateNodes', 'lastCheckedAt', 'reputationScore', 'updateFrequencyHours', 'lastError', 'notes', 'createdAt']) &&
+             isValidId(data.id) &&
+             data.name is string && data.name.size() > 0 && data.name.size() <= 128 &&
+             data.url is string && data.url.size() > 0 && data.url.size() <= 1024 && data.url.matches('^https?://.+') &&
+             data.type in ['github', 'raw_url', 'subscription', 'git_repo', 'rss'] &&
+             data.status in ['active', 'inactive', 'error', 'pending'] &&
+             data.totalNodes is number && data.totalNodes >= 0 && data.totalNodes <= 100000 &&
+             data.workingNodes is number && data.workingNodes >= 0 && data.workingNodes <= 100000 &&
+             data.reputationScore is number && data.reputationScore >= 0 && data.reputationScore <= 100 &&
+             data.createdAt is string && data.createdAt.size() <= 64 &&
+             isOptNumber(data, 'quarantinedNodes', 0, 100000) &&
+             isOptNumber(data, 'duplicateNodes', 0, 100000) &&
+             isOptNumber(data, 'updateFrequencyHours', 0, 720) &&
+             isOptString(data, 'lastCheckedAt', 64) &&
+             isOptString(data, 'lastError', 512) &&
+             isOptString(data, 'notes', 512);
+    }
+
+    function isValidSourceRun(data) {
+      return data.keys().hasAll(['id', 'sourceId', 'status', 'totalFound', 'importedCount', 'duplicateCount', 'quarantinedCount', 'timestamp']) &&
+             data.keys().hasOnly(['id', 'sourceId', 'sourceName', 'status', 'detectedFormat', 'bytesFetched', 'httpStatus', 'totalFound', 'importedCount', 'duplicateCount', 'quarantinedCount', 'errorMessage', 'timestamp']) &&
+             isValidId(data.id) &&
+             isValidId(data.sourceId) &&
+             data.status in ['completed', 'partial', 'error'] &&
+             data.totalFound is number && data.totalFound >= 0 && data.totalFound <= 100000 &&
+             data.importedCount is number && data.importedCount >= 0 && data.importedCount <= 100000 &&
+             data.duplicateCount is number && data.duplicateCount >= 0 && data.duplicateCount <= 100000 &&
+             data.quarantinedCount is number && data.quarantinedCount >= 0 && data.quarantinedCount <= 100000 &&
+             data.timestamp is string && data.timestamp.size() <= 64 &&
+             isOptString(data, 'sourceName', 128) &&
+             isOptString(data, 'detectedFormat', 64) &&
+             isOptNumber(data, 'bytesFetched', 0, 50000000) &&
+             isOptNumber(data, 'httpStatus', 0, 599) &&
+             isOptString(data, 'errorMessage', 512);
+    }
+
+    function isValidNode(data) {
+      return data.keys().hasAll(['id', 'sourceId', 'protocol', 'hostname', 'port', 'configurationHash', 'validationStatus', 'probeStatus', 'firstSeen']) &&
+             data.keys().hasOnly(['id', 'sourceId', 'sourceIds', 'sourceName', 'protocol', 'hostname', 'port', 'label', 'country', 'countryCode', 'geoConfidence', 'configurationHash', 'validationStatus', 'probeStatus', 'latencyMs', 'stabilityScore', 'overallScore', 'configPreview', 'lastChecked', 'firstSeen', 'lastSeen', 'city', 'asn']) &&
+             isValidId(data.id) &&
+             data.sourceId is string && data.sourceId.size() > 0 && data.sourceId.size() <= 128 &&
+             data.protocol in ['vless', 'vmess', 'trojan', 'shadowsocks', 'socks5', 'http', 'wireguard', 'hysteria2'] &&
+             data.hostname is string && data.hostname.size() > 0 && data.hostname.size() <= 256 &&
+             data.port is number && data.port >= 1 && data.port <= 65535 &&
+             data.configurationHash is string && data.configurationHash.size() > 0 && data.configurationHash.size() <= 128 &&
+             data.validationStatus in ['valid', 'quarantine', 'invalid'] &&
+             data.probeStatus in ['untested', 'reachable', 'handshake_ok', 'tunnel_ok', 'offline'] &&
+             data.firstSeen is string && data.firstSeen.size() <= 64 &&
+             (!('sourceIds' in data) || (data.sourceIds is list && data.sourceIds.size() <= 25 && (data.sourceIds.size() == 0 || data.sourceIds[0] is string))) &&
+             isOptString(data, 'sourceName', 128) &&
+             isOptString(data, 'label', 160) &&
+             isOptString(data, 'country', 64) &&
+             isOptString(data, 'countryCode', 16) &&
+             (!('geoConfidence' in data) || data.geoConfidence in ['verified', 'inferred_label', 'unknown']) &&
+             isOptNumber(data, 'latencyMs', 0, 60000) &&
+             isOptNumber(data, 'stabilityScore', 0, 100) &&
+             isOptNumber(data, 'overallScore', 0, 100) &&
+             isOptString(data, 'configPreview', 512) &&
+             isOptString(data, 'lastChecked', 64) &&
+             isOptString(data, 'lastSeen', 64) &&
+             isOptString(data, 'city', 128) &&
+             isOptString(data, 'asn', 128);
+    }
+
+    function isValidQuarantineItem(data) {
+      return data.keys().hasAll(['id', 'sourceId', 'reason', 'rawPreview', 'timestamp']) &&
+             data.keys().hasOnly(['id', 'sourceId', 'sourceName', 'reason', 'rawPreview', 'detectedScheme', 'timestamp']) &&
+             isValidId(data.id) &&
+             data.sourceId is string && data.sourceId.size() > 0 && data.sourceId.size() <= 128 &&
+             data.reason is string && data.reason.size() > 0 && data.reason.size() <= 256 &&
+             data.rawPreview is string && data.rawPreview.size() <= 256 &&
+             data.timestamp is string && data.timestamp.size() <= 64 &&
+             isOptString(data, 'sourceName', 128) &&
+             isOptString(data, 'detectedScheme', 64);
+    }
+
+    function isValidAgent(data) {
+      return data.keys().hasAll(['id', 'name', 'code', 'status', 'processedCount', 'errorCount']) &&
+             data.keys().hasOnly(['id', 'name', 'code', 'description', 'task', 'status', 'lastRunAt', 'processedCount', 'errorCount']) &&
+             data.id is string && data.id.size() > 0 && data.id.size() <= 64 && data.id.matches('^[a-zA-Z0-9_\\-]+$') &&
+             data.name is string && data.name.size() <= 128 &&
+             data.code is string && data.code.size() <= 64 &&
+             data.status in ['idle', 'running', 'completed', 'error', 'not_implemented'] &&
+             data.processedCount is number && data.processedCount >= 0 &&
+             data.errorCount is number && data.errorCount >= 0 &&
+             isOptString(data, 'description', 512) &&
+             isOptString(data, 'task', 512) &&
+             isOptString(data, 'lastRunAt', 64);
+    }
+
+    function isValidSubscription(data) {
+      return data.keys().hasAll(['id', 'userId', 'name', 'token', 'routingMode', 'createdAt']) &&
+             data.keys().hasOnly(['id', 'userId', 'name', 'token', 'maxProfiles', 'activeProfilesCount', 'routingMode', 'lastRefreshedAt', 'createdAt']) &&
+             isValidId(data.id) &&
+             data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 &&
+             data.name is string && data.name.size() > 0 && data.name.size() <= 128 &&
+             data.token is string && data.token.size() >= 12 && data.token.size() <= 128 &&
+             data.routingMode in ['auto', 'speed', 'stability', 'low_latency', 'manual'] &&
+             data.createdAt is string && data.createdAt.size() <= 64 &&
+             isOptNumber(data, 'maxProfiles', 1, 100) &&
+             isOptNumber(data, 'activeProfilesCount', 0, 100) &&
+             isOptString(data, 'lastRefreshedAt', 64);
+    }
+
+    function isValidProfile(data) {
+      return data.keys().hasAll(['id', 'userId', 'subscriptionId', 'name', 'token', 'status', 'createdAt']) &&
+             data.keys().hasOnly(['id', 'userId', 'subscriptionId', 'name', 'status', 'deviceLimit', 'activeDevices', 'token', 'clientFormat', 'lastAccessedAt', 'createdAt']) &&
+             isValidId(data.id) &&
+             data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 &&
+             isValidId(data.subscriptionId) &&
+             data.name is string && data.name.size() > 0 && data.name.size() <= 128 &&
+             data.token is string && data.token.size() >= 12 && data.token.size() <= 128 &&
+             data.status in ['active', 'disabled'] &&
+             data.createdAt is string && data.createdAt.size() <= 64 &&
+             isOptNumber(data, 'deviceLimit', 1, 50) &&
+             isOptNumber(data, 'activeDevices', 0, 50) &&
+             (!('clientFormat' in data) || data.clientFormat in ['auto', 'clash', 'sing-box', 'v2ray', 'shadowrocket', 'hiddify']) &&
+             isOptString(data, 'lastAccessedAt', 64);
+    }
+
+    function isValidMonitoringEvent(data) {
+      return data.keys().hasAll(['id', 'type', 'severity', 'message', 'timestamp']) &&
+             data.keys().hasOnly(['id', 'type', 'severity', 'message', 'details', 'timestamp']) &&
+             isValidId(data.id) &&
+             data.type in ['source', 'node', 'agent', 'subscription', 'security', 'healing', 'system'] &&
+             data.severity in ['info', 'warning', 'error', 'critical'] &&
+             data.message is string && data.message.size() > 0 && data.message.size() <= 512 &&
+             data.timestamp is string && data.timestamp.size() <= 64 &&
+             isOptString(data, 'details', 1024);
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['id', 'actor', 'action', 'timestamp']) &&
+             data.keys().hasOnly(['id', 'actor', 'actorUid', 'action', 'target', 'details', 'timestamp']) &&
+             isValidId(data.id) &&
+             data.actor is string && data.actor.size() > 0 && data.actor.size() <= 128 &&
+             data.action is string && data.action.size() > 0 && data.action.size() <= 128 &&
+             data.timestamp is string && data.timestamp.size() <= 64 &&
+             isOptString(data, 'actorUid', 128) &&
+             isOptString(data, 'target', 256) &&
+             isOptString(data, 'details', 1024);
+    }
+
+    function isValidSystemSettings(data) {
+      return data.keys().hasAll(['id', 'autoHealEnabled', 'probeIntervalMinutes', 'maxNodesPerSubscription', 'updatedAt']) &&
+             data.keys().hasOnly(['id', 'autoHealEnabled', 'probeIntervalMinutes', 'maxNodesPerSubscription', 'maxFetchBytes', 'updatedAt']) &&
+             data.id is string && data.id.size() > 0 && data.id.size() <= 64 && data.id.matches('^[a-zA-Z0-9_\\-]+$') &&
+             data.autoHealEnabled is bool &&
+             data.probeIntervalMinutes is number && data.probeIntervalMinutes >= 1 && data.probeIntervalMinutes <= 1440 &&
+             data.maxNodesPerSubscription is number && data.maxNodesPerSubscription >= 1 && data.maxNodesPerSubscription <= 200 &&
+             data.updatedAt is string && data.updatedAt.size() <= 64 &&
+             isOptNumber(data, 'maxFetchBytes', 1024, 20000000);
+    }
+
+    // --- Collection Security Match Rules ---
+
+    // Admins roster (read-only for admins)
+    match /admins/{adminId} {
+      allow get: if isAdmin() && isValidId(adminId);
+      allow list: if isAdmin();
+      allow write: if false;
+    }
+
+    // Users collection (no self-assigned admin/operator roles!)
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isSignedIn() && isValidId(userId) && isValidUser(incoming()) &&
+                    incoming().id == userId && (
+                      isAdmin() ||
+                      (isOwner(userId) && isEmailVerified() && incoming().role == 'viewer')
+                    );
+      allow update: if isSignedIn() && isValidId(userId) && isValidUser(incoming()) && (
+        isAdmin() ||
+        (isOwner(userId) &&
+         incoming().id == existing().id &&
+         incoming().email == existing().email &&
+         incoming().role == existing().role &&
+         incoming().createdAt == existing().createdAt &&
+         incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']))
+      );
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    // Sources collection
+    match /sources/{sourceId} {
+      allow get: if isSignedIn() && isValidId(sourceId);
+      allow list: if isSignedIn();
+      allow create: if isAdmin() && isValidId(sourceId) && isValidSource(incoming()) && incoming().id == sourceId;
+      allow update: if isAdmin() && isValidId(sourceId) && isValidSource(incoming()) &&
+                    incoming().id == existing().id &&
+                    incoming().createdAt == existing().createdAt;
+      allow delete: if isAdmin() && isValidId(sourceId);
+    }
+
+    // Source ingestion run history (immutable append-only)
+    match /sourceRuns/{runId} {
+      allow get: if isSignedIn() && isValidId(runId);
+      allow list: if isSignedIn();
+      allow create: if isAdmin() && isValidId(runId) && isValidSourceRun(incoming()) && incoming().id == runId;
+      allow update, delete: if false;
+    }
+
+    // Nodes collection
+    match /nodes/{nodeId} {
+      allow get: if isSignedIn() && isValidId(nodeId);
+      allow list: if isSignedIn();
+      allow create: if isAdmin() && isValidId(nodeId) && isValidNode(incoming()) && incoming().id == nodeId;
+      allow update: if isAdmin() && isValidId(nodeId) && isValidNode(incoming()) &&
+                    incoming().id == existing().id &&
+                    incoming().firstSeen == existing().firstSeen;
+      allow delete: if isAdmin() && isValidId(nodeId);
+    }
+
+    // Quarantine items (unparseable/unsupported configs isolated from pool)
+    match /quarantineItems/{itemId} {
+      allow get: if isSignedIn() && isValidId(itemId);
+      allow list: if isSignedIn();
+      allow create: if isAdmin() && isValidId(itemId) && isValidQuarantineItem(incoming()) && incoming().id == itemId;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(itemId);
+    }
+
+    // Agents collection
+    match /agents/{agentId} {
+      allow get: if isSignedIn() && isValidId(agentId);
+      allow list: if isSignedIn();
+      allow create: if isAdmin() && isValidId(agentId) && isValidAgent(incoming()) && incoming().id == agentId;
+      allow update: if isAdmin() && isValidId(agentId) && isValidAgent(incoming()) && incoming().id == existing().id;
+      allow delete: if isAdmin() && isValidId(agentId);
+    }
+
+    // Subscriptions collection (strict owner/admin isolation)
+    match /subscriptions/{subscriptionId} {
+      allow get: if isSignedIn() && isValidId(subscriptionId) && (isAdmin() || resource.data.userId == request.auth.uid);
+      allow list: if isSignedIn() && (isAdmin() || resource.data.userId == request.auth.uid);
+      allow create: if isEmailVerified() && isValidId(subscriptionId) && isValidSubscription(incoming()) &&
+                    incoming().id == subscriptionId &&
+                    (isAdmin() || incoming().userId == request.auth.uid);
+      allow update: if isEmailVerified() && isValidId(subscriptionId) && isValidSubscription(incoming()) &&
+                    incoming().id == existing().id &&
+                    incoming().userId == existing().userId &&
+                    incoming().createdAt == existing().createdAt &&
+                    (isAdmin() || (
+                      existing().userId == request.auth.uid &&
+                      incoming().token == existing().token &&
+                      incoming().diff(existing()).affectedKeys().hasOnly(['name', 'routingMode', 'lastRefreshedAt'])
+                    ));
+      allow delete: if isEmailVerified() && isValidId(subscriptionId) &&
+                    (isAdmin() || existing().userId == request.auth.uid);
+    }
+
+    // Profiles collection (strict userId isolation + parent subscription check)
+    match /profiles/{profileId} {
+      allow get: if isSignedIn() && isValidId(profileId) && (isAdmin() || resource.data.userId == request.auth.uid);
+      allow list: if isSignedIn() && (isAdmin() || resource.data.userId == request.auth.uid);
+      allow create: if isEmailVerified() && isValidId(profileId) && isValidProfile(incoming()) &&
+                    incoming().id == profileId &&
+                    (isAdmin() || incoming().userId == request.auth.uid) &&
+                    exists(/databases/$(database)/documents/subscriptions/$(incoming().subscriptionId)) &&
+                    (isAdmin() || get(/databases/$(database)/documents/subscriptions/$(incoming().subscriptionId)).data.userId == request.auth.uid);
+      allow update: if isEmailVerified() && isValidId(profileId) && isValidProfile(incoming()) &&
+                    incoming().id == existing().id &&
+                    incoming().userId == existing().userId &&
+                    incoming().subscriptionId == existing().subscriptionId &&
+                    incoming().createdAt == existing().createdAt &&
+                    (isAdmin() || (
+                      existing().userId == request.auth.uid &&
+                      incoming().token == existing().token &&
+                      incoming().diff(existing()).affectedKeys().hasOnly(['name', 'status', 'deviceLimit', 'clientFormat', 'lastAccessedAt'])
+                    ));
+      allow delete: if isEmailVerified() && isValidId(profileId) &&
+                    (isAdmin() || existing().userId == request.auth.uid);
+    }
+
+    // Monitoring events (append-only, admin create)
+    match /monitoringEvents/{eventId} {
+      allow get: if isSignedIn() && isValidId(eventId);
+      allow list: if isSignedIn();
+      allow create: if isAdmin() && isValidId(eventId) && isValidMonitoringEvent(incoming()) && incoming().id == eventId;
+      allow update, delete: if false;
+    }
+
+    // Audit logs (append-only, admin read & create only)
+    match /auditLogs/{logId} {
+      allow get: if isAdmin() && isValidId(logId);
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(logId) && isValidAuditLog(incoming()) && incoming().id == logId;
+      allow update, delete: if false;
+    }
+
+    // System settings
+    match /systemSettings/{settingId} {
+      allow get: if isSignedIn() && isValidId(settingId);
+      allow list: if isSignedIn();
+      allow create, update: if isAdmin() && isValidId(settingId) && isValidSystemSettings(incoming()) && incoming().id == settingId;
+      allow delete: if false;
+    }
+  }
+}
