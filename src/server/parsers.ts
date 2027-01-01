@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import type { GeoConfidence, ProtocolType, VpnNode } from '../types/index.js';
+import type { GeoConfidence, ProtocolType, VpnNode } from '../types/index.ts';
 
 export interface ParseResult {
   nodes: VpnNode[];
@@ -571,19 +571,67 @@ export function parseClashYamlProxies(yamlText: string, sourceId: string): Parse
   return { nodes, quarantined, totalFound, duplicateCount, detectedFormat: 'clash-yaml' };
 }
 
-export function parseRawSubscriptionContent(rawText: string, sourceId: string): ParseResult {
-  const nodes: VpnNode[] = [];
-  const quarantined: ParseResult['quarantined'] = [];
-  const seenHashes = new Set<string>();
-  let duplicateCount = 0;
-  let detectedFormat = 'uri-list';
+function parseSingleUriLine(
+  line: string,
+  sourceId: string,
+  seenHashes: Set<string>,
+  nodes: VpnNode[],
+  quarantined: ParseResult['quarantined']
+): { duplicate: boolean } {
+  const scheme = (line.split('://')[0] || 'unknown').toLowerCase().slice(0, 32);
+  let node: VpnNode | null = null;
 
-  let text = rawText.trim();
-  if (!text) {
-    return { nodes, quarantined, totalFound: 0, duplicateCount: 0, detectedFormat: 'empty' };
+  if (line.startsWith('vless://')) {
+    node = parseVlessUri(line, sourceId);
+  } else if (line.startsWith('vmess://')) {
+    node = parseVmessUri(line, sourceId);
+  } else if (line.startsWith('trojan://')) {
+    node = parseTrojanUri(line, sourceId);
+  } else if (line.startsWith('ss://')) {
+    node = parseShadowsocksUri(line, sourceId);
+  } else if (line.startsWith('hysteria2://') || line.startsWith('hy2://')) {
+    node = parseHysteria2Uri(line, sourceId);
+  } else if (line.startsWith('socks5://') || line.startsWith('socks://')) {
+    node = parseGenericProxyUri(line, sourceId, 'socks5');
+  } else if (line.startsWith('http://') || line.startsWith('https://')) {
+    node = parseGenericProxyUri(line, sourceId, 'http');
+  } else {
+    quarantined.push({
+      raw: line.slice(0, 100),
+      reason: 'Unsupported or unparseable protocol scheme',
+      detectedScheme: scheme,
+    });
+    return { duplicate: false };
   }
 
-  // Detect base64-encoded subscription feed
+  if (!node) {
+    quarantined.push({
+      raw: maskUriSecret(line).slice(0, 100),
+      reason: 'Malformed URI parameters, missing credentials, or invalid port',
+      detectedScheme: scheme,
+    });
+    return { duplicate: false };
+  }
+
+  if (seenHashes.has(node.configurationHash)) {
+    return { duplicate: true };
+  }
+  seenHashes.add(node.configurationHash);
+  nodes.push(node);
+  return { duplicate: false };
+}
+
+function preprocessRawSubscription(rawText: string, sourceId: string):
+  | { immediate: ParseResult }
+  | { lines: string[]; detectedFormat: string } {
+  let text = rawText.trim();
+  if (!text) {
+    return {
+      immediate: { nodes: [], quarantined: [], totalFound: 0, duplicateCount: 0, detectedFormat: 'empty' },
+    };
+  }
+
+  let detectedFormat = 'uri-list';
   if (!text.includes('://') && !text.includes('proxies:') && !text.startsWith('{') && /^[A-Za-z0-9+/=_\-\r\n]+$/.test(text)) {
     try {
       const normalized = text.replace(/[\r\n]/g, '').replace(/-/g, '+').replace(/_/g, '/');
@@ -597,69 +645,85 @@ export function parseRawSubscriptionContent(rawText: string, sourceId: string): 
     }
   }
 
-  // Detect sing-box JSON
   if (text.startsWith('{') && text.includes('"outbounds"')) {
-    return parseSingBoxJson(text, sourceId);
+    return { immediate: parseSingBoxJson(text, sourceId) };
   }
-
-  // Detect Clash YAML
   if (/^proxies:\s*$/m.test(text) || (text.includes('proxies:') && text.includes('server:'))) {
-    return parseClashYamlProxies(text, sourceId);
+    return { immediate: parseClashYamlProxies(text, sourceId) };
   }
-
-  // Detect WireGuard INI config
   if (text.includes('[Interface]') && text.includes('[Peer]')) {
     const wgNode = parseWireguardConfig(text, sourceId);
     if (wgNode) {
-      nodes.push(wgNode);
-      return { nodes, quarantined, totalFound: 1, duplicateCount: 0, detectedFormat: 'wireguard-ini' };
+      return {
+        immediate: { nodes: [wgNode], quarantined: [], totalFound: 1, duplicateCount: 0, detectedFormat: 'wireguard-ini' },
+      };
     }
-    quarantined.push({ raw: text.slice(0, 100), reason: 'WireGuard config missing Endpoint or PublicKey', detectedScheme: 'wireguard' });
-    return { nodes, quarantined, totalFound: 1, duplicateCount: 0, detectedFormat: 'wireguard-ini' };
+    return {
+      immediate: {
+        nodes: [],
+        quarantined: [{ raw: text.slice(0, 100), reason: 'WireGuard config missing Endpoint or PublicKey', detectedScheme: 'wireguard' }],
+        totalFound: 1,
+        duplicateCount: 0,
+        detectedFormat: 'wireguard-ini',
+      },
+    };
   }
 
-  const lines = text.split(/[\r\n]+/);
+  return { lines: text.split(/[\r\n]+/), detectedFormat };
+}
+
+export function parseRawSubscriptionContent(rawText: string, sourceId: string): ParseResult {
+  const prep = preprocessRawSubscription(rawText, sourceId);
+  if ('immediate' in prep) return prep.immediate;
+
+  const nodes: VpnNode[] = [];
+  const quarantined: ParseResult['quarantined'] = [];
+  const seenHashes = new Set<string>();
+  let duplicateCount = 0;
   let totalFound = 0;
 
-  for (const rawLine of lines) {
+  for (const rawLine of prep.lines) {
     const line = rawLine.trim();
     if (!line || line.startsWith('#') || line.startsWith('//')) continue;
-
     totalFound++;
-    const scheme = (line.split('://')[0] || 'unknown').toLowerCase().slice(0, 32);
-    let node: VpnNode | null = null;
-
-    if (line.startsWith('vless://')) {
-      node = parseVlessUri(line, sourceId);
-    } else if (line.startsWith('vmess://')) {
-      node = parseVmessUri(line, sourceId);
-    } else if (line.startsWith('trojan://')) {
-      node = parseTrojanUri(line, sourceId);
-    } else if (line.startsWith('ss://')) {
-      node = parseShadowsocksUri(line, sourceId);
-    } else if (line.startsWith('hysteria2://') || line.startsWith('hy2://')) {
-      node = parseHysteria2Uri(line, sourceId);
-    } else if (line.startsWith('socks5://') || line.startsWith('socks://')) {
-      node = parseGenericProxyUri(line, sourceId, 'socks5');
-    } else if (line.startsWith('http://') || line.startsWith('https://')) {
-      node = parseGenericProxyUri(line, sourceId, 'http');
-    } else {
-      quarantined.push({ raw: line.slice(0, 100), reason: 'Unsupported or unparseable protocol scheme', detectedScheme: scheme });
-      continue;
-    }
-
-    if (!node) {
-      quarantined.push({ raw: maskUriSecret(line).slice(0, 100), reason: 'Malformed URI parameters, missing credentials, or invalid port', detectedScheme: scheme });
-      continue;
-    }
-
-    if (seenHashes.has(node.configurationHash)) {
+    if (parseSingleUriLine(line, sourceId, seenHashes, nodes, quarantined).duplicate) {
       duplicateCount++;
-      continue;
     }
-    seenHashes.add(node.configurationHash);
-    nodes.push(node);
   }
 
-  return { nodes, quarantined, totalFound, duplicateCount, detectedFormat };
+  return { nodes, quarantined, totalFound, duplicateCount, detectedFormat: prep.detectedFormat };
+}
+
+/**
+ * Non-blocking chunked parser yielding every 250 lines via setImmediate so WebSocket,
+ * SSE streaming, and Telegram polling remain responsive on large feeds.
+ */
+export async function parseRawSubscriptionContentAsync(
+  rawText: string,
+  sourceId: string,
+  chunkSize: number = 250
+): Promise<ParseResult> {
+  const prep = preprocessRawSubscription(rawText, sourceId);
+  if ('immediate' in prep) return prep.immediate;
+
+  const nodes: VpnNode[] = [];
+  const quarantined: ParseResult['quarantined'] = [];
+  const seenHashes = new Set<string>();
+  let duplicateCount = 0;
+  let totalFound = 0;
+
+  for (let i = 0; i < prep.lines.length; i++) {
+    const line = prep.lines[i].trim();
+    if (line && !line.startsWith('#') && !line.startsWith('//')) {
+      totalFound++;
+      if (parseSingleUriLine(line, sourceId, seenHashes, nodes, quarantined).duplicate) {
+        duplicateCount++;
+      }
+    }
+    if (i > 0 && i % chunkSize === 0) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  }
+
+  return { nodes, quarantined, totalFound, duplicateCount, detectedFormat: prep.detectedFormat };
 }

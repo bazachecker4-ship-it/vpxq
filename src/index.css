@@ -3,12 +3,23 @@
 @layer utilities {
   .font-handwriting {
     font-family: 'Caveat', cursive;
+    letter-spacing: 0.01em;
+    line-height: 1.2;
   }
   .font-script {
     font-family: 'Bad Script', cursive;
+    letter-spacing: 0.01em;
+    line-height: 1.4;
+  }
+  .font-cursive {
+    font-family: 'Marck Script', cursive;
+    letter-spacing: 0.015em;
+    line-height: 1.35;
   }
   .font-notes {
     font-family: 'Neucha', cursive;
+    letter-spacing: 0.01em;
+    line-height: 1.42;
   }
   .font-mono {
     font-family: 'JetBrains Mono', monospace;
@@ -28,46 +39,176 @@
   --color-green: #397A55;
 }
 
+/* Classic Russian Engineer's Squared Grid Notebook (5mm double-scale + warm rag paper) */
 body {
   background-color: #F4EBD8;
   color: #252525;
-  background-image: 
-    linear-gradient(to right, rgba(200, 213, 217, 0.55) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(200, 213, 217, 0.55) 1px, transparent 1px),
-    radial-gradient(ellipse at 15% 25%, rgba(225, 210, 180, 0.3) 0%, transparent 75%),
-    radial-gradient(ellipse at 85% 75%, rgba(215, 200, 170, 0.25) 0%, transparent 65%);
-  background-size: 24px 24px, 24px 24px, 100% 100%, 100% 100%;
+  font-family: 'Neucha', cursive;
+  background-image:
+    linear-gradient(to right, rgba(23, 74, 131, 0.095) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(23, 74, 131, 0.095) 1px, transparent 1px),
+    linear-gradient(to right, rgba(200, 213, 217, 0.36) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(200, 213, 217, 0.36) 1px, transparent 1px),
+    radial-gradient(ellipse at 14% 22%, rgba(225, 210, 180, 0.32) 0%, transparent 72%),
+    radial-gradient(ellipse at 86% 78%, rgba(215, 200, 170, 0.24) 0%, transparent 66%);
+  background-size: 24px 24px, 24px 24px, 6px 6px, 6px 6px, 100% 100%, 100% 100%;
 }
 
-/* Authentic handmade notebook card styling with organic imperfections */
-.notebook-card {
-  background-color: rgba(248, 243, 233, 0.97);
-  border: 1.5px solid rgba(23, 74, 131, 0.42);
-  box-shadow: 3px 4px 0px rgba(23, 74, 131, 0.12), 1px 2px 4px rgba(0,0,0,0.06);
-  border-radius: 255px 15px 225px 15px/15px 225px 15px 255px;
+/* Main notebook sheet margin rule + punched ring perforations (classic Russian engineering notebook) */
+.notebook-page-shell {
   position: relative;
-  transition: transform 120ms ease;
+  background-color: transparent;
+}
+@media (min-width: 1024px) {
+  .notebook-page-shell::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 28px;
+    width: 1.5px;
+    background: linear-gradient(
+      to bottom,
+      rgba(195, 68, 56, 0.28),
+      rgba(195, 68, 56, 0.44) 50%,
+      rgba(195, 68, 56, 0.22)
+    );
+    pointer-events: none;
+  }
+  .notebook-page-shell::after {
+    content: '';
+    position: absolute;
+    top: 28px;
+    bottom: 28px;
+    left: 8px;
+    width: 12px;
+    background-image: radial-gradient(
+      circle at 6px 24px,
+      rgba(37, 37, 37, 0.16) 0px,
+      rgba(37, 37, 37, 0.08) 4px,
+      rgba(23, 74, 131, 0.18) 5px,
+      transparent 5.8px
+    );
+    background-size: 12px 96px;
+    background-repeat: repeat-y;
+    pointer-events: none;
+  }
+}
+
+/* Transparent hand-drawn notebook card — grid shows cleanly straight through */
+.notebook-card {
+  background-color: transparent;
+  border: 1.5px solid rgba(23, 74, 131, 0.46);
+  border-radius: 255px 15px 225px 15px/15px 225px 15px 255px;
+  font-family: 'Neucha', cursive;
+  position: relative;
+  transition: transform 120ms ease, border-color 140ms ease, background-color 140ms ease;
 }
 
 .notebook-card:hover {
-  transform: translateY(-1px);
+  border-color: rgba(23, 74, 131, 0.72);
+  background-color: rgba(23, 74, 131, 0.025);
 }
 
 .notebook-card-dashed {
-  background-color: rgba(248, 243, 233, 0.97);
+  background-color: transparent;
   border: 1.5px dashed rgba(23, 74, 131, 0.48);
-  box-shadow: 2px 3px 0px rgba(23, 74, 131, 0.08);
   border-radius: 255px 15px 225px 15px/15px 225px 15px 255px;
+  font-family: 'Neucha', cursive;
+  position: relative;
 }
 
+/* Transparent handwritten form inputs seated directly on grid lines */
+.notebook-page-shell input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+.notebook-page-shell select,
+.notebook-page-shell textarea {
+  background-color: transparent;
+  color: #252525;
+}
+
+.notebook-page-shell input::placeholder,
+.notebook-page-shell textarea::placeholder {
+  color: rgba(23, 74, 131, 0.45);
+  font-family: 'Neucha', cursive;
+}
+
+/* Subtle paper halo so handwritten text/labels stay crisp right over grid intersections */
+.paper-halo {
+  text-shadow:
+    0 0 4px rgba(244, 235, 216, 0.92),
+    0 1px 0 rgba(244, 235, 216, 0.7);
+}
+
+/* Highlighter marker & hand-drawn ink underlines */
 .pen-underline {
-  background-image: linear-gradient(120deg, rgba(232, 154, 54, 0.35) 0%, rgba(232, 154, 54, 0.45) 100%);
+  background-image: linear-gradient(120deg, rgba(232, 154, 54, 0.28) 0%, rgba(232, 154, 54, 0.42) 100%);
   background-repeat: no-repeat;
-  background-size: 100% 35%;
+  background-size: 100% 34%;
   background-position: 0 88%;
 }
 
+.wavy-ink-underline {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='5' viewBox='0 0 16 5'%3E%3Cpath d='M0 3 Q 4 0.5, 8 3 T 16 3' fill='none' stroke='%23174A83' stroke-width='1.4' stroke-linecap='round'/%3E%3C/svg%3E");
+  background-repeat: repeat-x;
+  background-position: 0 100%;
+  padding-bottom: 3px;
+}
+
+.wavy-ink-underline-red {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='5' viewBox='0 0 16 5'%3E%3Cpath d='M0 3 Q 4 0.5, 8 3 T 16 3' fill='none' stroke='%23C34438' stroke-width='1.35' stroke-linecap='round'/%3E%3C/svg%3E");
+  background-repeat: repeat-x;
+  background-position: 0 100%;
+  padding-bottom: 3px;
+}
+
+/* Red ink margin correction strikethrough for offline/degraded nodes */
+.ink-strike-red {
+  text-decoration: line-through;
+  text-decoration-color: rgba(195, 68, 56, 0.85);
+  text-decoration-thickness: 1.5px;
+  color: rgba(37, 37, 37, 0.58);
+}
+
+/* Transparent ballpoint notebook buttons — ink outline + handwritten Cyrillic */
+.ink-btn-primary {
+  background-color: transparent;
+  color: #174A83;
+  font-family: 'Neucha', cursive;
+  font-weight: 400;
+  letter-spacing: 0.015em;
+  border: 1.5px solid #174A83;
+  border-radius: 24px 7px 22px 8px / 8px 20px 8px 22px;
+  background-image: linear-gradient(120deg, rgba(232, 154, 54, 0.14) 0%, rgba(232, 154, 54, 0.05) 100%);
+  transition: transform 90ms ease, border-color 120ms ease, background-color 120ms ease;
+}
+.ink-btn-primary:hover:not(:disabled) {
+  background-color: rgba(232, 154, 54, 0.18);
+  border-color: #0F3968;
+}
+.ink-btn-primary:active:not(:disabled) {
+  transform: translate(1px, 1px);
+}
+
+.ink-btn-secondary {
+  background-color: transparent;
+  color: #174A83;
+  font-family: 'Neucha', cursive;
+  letter-spacing: 0.012em;
+  border: 1.25px dashed rgba(23, 74, 131, 0.55);
+  border-radius: 16px 8px 18px 6px / 6px 16px 7px 18px;
+  transition: transform 90ms ease, border-color 120ms ease, background-color 120ms ease;
+}
+.ink-btn-secondary:hover:not(:disabled) {
+  background-color: rgba(23, 74, 131, 0.07);
+  border-style: solid;
+  border-color: rgba(23, 74, 131, 0.85);
+}
+.ink-btn-secondary:active:not(:disabled) {
+  transform: translate(1px, 1px);
+}
+
 .red-stamp {
+  background-color: transparent;
   border: 1.5px solid #C34438;
   color: #C34438;
   transform: rotate(-1.5deg);
@@ -77,6 +218,7 @@ body {
 }
 
 .blue-stamp {
+  background-color: transparent;
   border: 1.5px solid #174A83;
   color: #174A83;
   font-family: 'Handjet', monospace;
@@ -84,10 +226,56 @@ body {
 }
 
 .green-stamp {
+  background-color: transparent;
   border: 1.5px solid #397A55;
   color: #397A55;
   font-family: 'Handjet', monospace;
   font-weight: 700;
+}
+
+/* SVG ballpoint stroke-draw animation */
+@keyframes inkDraw {
+  from {
+    stroke-dashoffset: var(--ink-len, 220);
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.ink-draw-path {
+  stroke-dasharray: var(--ink-len, 220);
+  stroke-dashoffset: 0;
+  animation: inkDraw 900ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
+/* Real-time collaborative cursor click/tap ink ripple (compositor-only) */
+@keyframes cursorInkRipple {
+  0% {
+    opacity: 0.88;
+    transform: translate(-50%, -50%) scale(0.22);
+  }
+  70% {
+    opacity: 0.42;
+    transform: translate(-50%, -50%) scale(1.65);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(2.25);
+  }
+}
+
+.cursor-ink-ripple {
+  animation: cursorInkRipple 880ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* Hide scrollbars cleanly for horizontal notebook index tabs */
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
 }
 
 /* Custom scrollbars like drawn lines */
@@ -96,14 +284,14 @@ body {
   height: 6px;
 }
 ::-webkit-scrollbar-track {
-  background: rgba(200, 213, 217, 0.2);
+  background: rgba(200, 213, 217, 0.16);
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(23, 74, 131, 0.3);
+  background: rgba(23, 74, 131, 0.28);
   border-radius: 3px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(23, 74, 131, 0.6);
+  background: rgba(23, 74, 131, 0.56);
 }
 
 h1, h2, h3 {
@@ -146,5 +334,36 @@ h1, h2, h3 {
 .tg-viewport-root {
   min-height: var(--tg-viewport-stable-height, 100vh);
 }
+
+/* Mobile ergonomics & scaled down typography for small viewports */
+@media (max-width: 640px) {
+  body {
+    font-size: 14px;
+    background-size: 20px 20px, 20px 20px, 5px 5px, 5px 5px, 100% 100%, 100% 100%;
+  }
+
+  .font-handwriting {
+    font-size: 1.55rem;
+    line-height: 1.15;
+  }
+
+  .notebook-card,
+  .notebook-card-dashed {
+    padding: 0.85rem;
+    border-radius: 140px 10px 120px 10px/10px 120px 10px 140px;
+  }
+
+  button:not(.p-1):not(.p-0),
+  a {
+    touch-action: manipulation;
+  }
+
+  .ink-btn-primary,
+  .ink-btn-secondary {
+    padding-top: 0.35rem;
+    padding-bottom: 0.35rem;
+  }
+}
+
 
 

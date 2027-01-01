@@ -293,7 +293,7 @@ export const TelegramView: React.FC<Props> = ({
 
           {telegramUser ? (
             <div className="space-y-4">
-              <div className="flex items-center gap-3 p-3 bg-[#F4EBD8] border border-[#397A55]/40 rounded">
+              <div className="flex items-center gap-3 p-3 border border-dashed border-[#397A55]/55 rounded">
                 <CheckCircle2 className="w-6 h-6 text-[#397A55] shrink-0" />
                 <div className="min-w-0">
                   <div className="font-mono text-sm font-semibold text-[#174A83] truncate">
@@ -343,12 +343,12 @@ export const TelegramView: React.FC<Props> = ({
                     value={code}
                     onChange={(e) => setCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
                     placeholder="123456"
-                    className="w-36 px-3 py-2 text-sm font-mono tracking-widest bg-[#F4EBD8] border border-[#174A83]/40 rounded focus:outline-none focus:border-[#174A83]"
+                    className="w-36 px-3 py-2 text-sm font-mono tracking-widest border border-dashed border-[#174A83]/50 rounded focus:outline-none focus:border-[#174A83]"
                   />
                   <button
                     type="submit"
                     disabled={busy || !telegramStatus?.configured || code.length !== 6}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-mono bg-[#174A83] text-[#F4EBD8] rounded hover:bg-[#174A83]/90 disabled:opacity-40 cursor-pointer"
+                    className="ink-btn-primary inline-flex items-center gap-1.5 px-4 py-2 text-sm disabled:opacity-40 cursor-pointer"
                   >
                     Войти
                   </button>
@@ -405,8 +405,28 @@ export const TelegramView: React.FC<Props> = ({
           </div>
 
           {polling?.lastError && (
-            <div className="p-2 border border-[#C34438]/40 bg-[#C34438]/5 rounded font-mono text-[11px] text-[#C34438] break-words">
-              {polling.lastError}
+            <div className="p-2.5 border border-[#C34438]/40 bg-[#C34438]/5 rounded font-mono text-[11px] text-[#C34438] break-words space-y-1.5">
+              <div className="font-semibold">
+                {polling.lastErrorCode ? `HTTP ${polling.lastErrorCode} · ` : ''}
+                {polling.lastError}
+              </div>
+              {(/unauthorized/i.test(polling.lastError) || polling.lastErrorCode === 401) && (
+                <div className="text-[#252525]/85 font-notes text-xs leading-snug border-t border-dashed border-[#C34438]/30 pt-1.5 space-y-0.5">
+                  <div>
+                    {polling.tokenHint ||
+                      'Telegram отклонил токен бота. Обычно это означает, что токен отозван, устарел или скопирован с лишними символами.'}
+                  </div>
+                  <div>
+                    1. Откройте <code className="font-mono text-[10px]">@BotFather</code> → <code className="font-mono text-[10px]">/mybots</code> → выберите бота → <strong>API Token</strong> (или <code className="font-mono text-[10px]">/revoke</code>).
+                  </div>
+                  <div>
+                    2. Обновите секрет <code className="font-mono text-[10px]">TELEGRAM_BOT_TOKEN</code> в <strong>Settings &gt; Secrets</strong> (без кавычек и без префикса <code className="font-mono text-[10px]">bot</code>).
+                  </div>
+                  <div>
+                    3. Перезапустите сервер или нажмите <strong>«Запустить Polling»</strong> ниже.
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -433,7 +453,7 @@ export const TelegramView: React.FC<Props> = ({
           {BOT_MENU_SECTIONS.map((sec) => (
             <div
               key={sec.title}
-              className="border border-[#174A83]/20 bg-[#F4EBD8]/70 p-3 rounded space-y-1"
+              className="border border-dashed border-[#174A83]/40 p-3 rounded space-y-1"
             >
               <div className="font-mono text-xs font-semibold text-[#174A83]">{sec.title}</div>
               <p className="font-notes text-xs text-[#252525]/80">{sec.desc}</p>
@@ -454,7 +474,7 @@ export const TelegramView: React.FC<Props> = ({
               <button
                 onClick={handleStartPolling}
                 disabled={busy || !telegramStatus?.configured || pollingActive}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-mono bg-[#397A55] text-[#F4EBD8] rounded hover:bg-[#397A55]/90 disabled:opacity-40 cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-sm font-notes border border-[#397A55] text-[#397A55] rounded hover:bg-[#397A55]/10 disabled:opacity-40 cursor-pointer"
               >
                 <Play className="w-3.5 h-3.5" />
                 Запустить Polling
@@ -485,32 +505,32 @@ export const TelegramView: React.FC<Props> = ({
           </p>
         ) : (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            <form onSubmit={handleSendTest} className="space-y-3 border border-[#174A83]/20 bg-[#F4EBD8]/60 p-4 rounded">
-              <div className="font-mono text-xs font-semibold text-[#174A83]">Отправить тестовое сообщение</div>
+            <form onSubmit={handleSendTest} className="space-y-3 border border-dashed border-[#174A83]/40 p-4 rounded">
+              <div className="font-notes text-base font-semibold text-[#174A83]">Отправить тестовое сообщение</div>
               <input
                 type="text"
                 value={testChatId}
                 onChange={(e) => setTestChatId(e.target.value)}
                 placeholder="Chat ID (например 123456789)"
-                className="w-full px-3 py-2 text-xs font-mono bg-[#F4EBD8] border border-[#174A83]/40 rounded"
+                className="w-full px-3 py-2 text-sm font-mono border border-dashed border-[#174A83]/50 rounded"
               />
               <textarea
                 rows={2}
                 value={testMsg}
                 onChange={(e) => setTestMsg(e.target.value)}
-                className="w-full px-3 py-2 text-xs font-mono bg-[#F4EBD8] border border-[#174A83]/40 rounded"
+                className="w-full px-3 py-2 text-sm font-notes border border-dashed border-[#174A83]/50 rounded"
               />
               <button
                 type="submit"
                 disabled={busy || !telegramStatus?.configured || !testChatId.trim()}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-mono bg-[#174A83] text-[#F4EBD8] rounded hover:bg-[#174A83]/90 disabled:opacity-40 cursor-pointer"
+                className="ink-btn-primary inline-flex items-center gap-1.5 px-4 py-1.5 text-sm disabled:opacity-40 cursor-pointer"
               >
                 <Send className="w-3.5 h-3.5" />
                 Отправить
               </button>
             </form>
 
-            <div className="border border-[#174A83]/20 bg-[#F4EBD8]/60 p-4 rounded font-mono text-xs space-y-2">
+            <div className="border border-dashed border-[#174A83]/40 p-4 rounded font-mono text-xs space-y-2">
               <div className="font-semibold text-[#174A83]">Диагностика Telegram API и polling</div>
               {botInfo ? (
                 <pre className="text-[11px] whitespace-pre-wrap break-all max-h-48 overflow-y-auto text-[#252525]/85">
@@ -533,7 +553,7 @@ export const TelegramView: React.FC<Props> = ({
         {telegramStatus?.siteUrl && (
           <div className="pt-1 flex flex-wrap items-center gap-2">
             <span>• <strong>Mini App URL:</strong></span>
-            <code className="px-2 py-0.5 bg-[#F4EBD8] border border-[#174A83]/25 rounded text-[#174A83] break-all">
+            <code className="px-2 py-0.5 border border-dashed border-[#174A83]/40 rounded text-[#174A83] break-all">
               {telegramStatus.siteUrl}
             </code>
             <button

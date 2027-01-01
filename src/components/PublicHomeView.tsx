@@ -4,22 +4,42 @@ import {
   ArrowUpDown,
   Bot,
   Check,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Copy,
+  Eye,
+  Gauge,
   Globe,
+  MousePointer2,
   Radio,
   RefreshCw,
   Search,
   Send,
   Server,
   Share2,
+  SlidersHorizontal,
   Sparkles,
   Users,
   Zap,
 } from 'lucide-react';
-import { AntennaSchematic, CompassRose } from './NotebookSketch';
+import {
+  AntennaSchematic,
+  CompassRose,
+  HandDrawnArrow,
+  InkStampSeal,
+  NotebookRuleDivider,
+  PaperClipCorner,
+  RuShieldSketch,
+} from './NotebookSketch';
 import { useToast } from './ToastContext';
 import { AgentChatWidget } from './AgentChatWidget';
+import { BandwidthProbePanel } from './BandwidthProbePanel';
+import { WorkerGovernorPanel } from './WorkerGovernorPanel';
+import { HandNotation } from './HandNotation';
+import { MarginScratchpad } from './MarginScratchpad';
+import { NodeLatencySparkline } from './NodeLatencySparkline';
+import { formatRuCount } from '../utils/ruFormat';
 import {
   ALL_REAL_SOURCES,
   GLOBAL_GITHUB_SOURCES,
@@ -35,6 +55,7 @@ import type {
   SchedulerStatus,
   TelegramStatus,
   TrialInfo,
+  TrialPreviewResponse,
 } from '../types';
 
 interface Props {
@@ -67,9 +88,13 @@ interface Props {
   onRefreshOverview: () => Promise<void>;
   onServersUpdated: (nextServers: PublicServerItem[]) => void;
   onSendWsPing: () => void;
+  cursorsEnabled?: boolean;
+  onToggleCursors?: () => void;
+  onSendCursorWave?: () => void;
   onOpenAiChat?: () => void;
   onOpenTelegram: () => void;
   onOpenCabinet: () => void;
+  onOpenMiniBrowser?: (url?: string) => void;
 }
 
 const ENTRY_LABELS: Record<AgentStreamEntry['kind'], { label: string; color: string }> = {
@@ -83,12 +108,27 @@ const ENTRY_LABELS: Record<AgentStreamEntry['kind'], { label: string; color: str
 };
 
 const CLIENT_PRESETS = [
-  { id: 'auto', label: 'Auto' },
+  { id: 'auto', label: 'Авто (User-Agent)' },
   { id: 'v2rayng', label: 'v2rayNG' },
   { id: 'hiddify', label: 'Hiddify' },
   { id: 'clash', label: 'Clash Meta' },
   { id: 'sing-box', label: 'sing-box' },
   { id: 'shadowrocket', label: 'Shadowrocket' },
+] as const;
+
+const POOL_MODES = [
+  { id: 'smart_ru', label: 'Умный РФ + TLS OK' },
+  { id: 'ru', label: 'Только РФ / WL' },
+  { id: 'tls_only', label: 'Только TLS OK' },
+  { id: 'all', label: 'Весь пул' },
+] as const;
+
+const FORMAT_MODES = [
+  { id: 'auto', label: 'Авто' },
+  { id: 'base64', label: 'Base64' },
+  { id: 'clash', label: 'Clash YAML' },
+  { id: 'sing-box', label: 'sing-box JSON' },
+  { id: 'raw', label: 'Raw URI' },
 ] as const;
 
 const TRIAL_PROTOS = [
@@ -137,17 +177,27 @@ export const PublicHomeView: React.FC<Props> = ({
   onRefreshOverview,
   onServersUpdated,
   onSendWsPing,
+  cursorsEnabled = true,
+  onToggleCursors,
+  onSendCursorWave,
   onOpenAiChat,
   onOpenTelegram,
   onOpenCabinet,
+  onOpenMiniBrowser,
 }) => {
   const { pushToast } = useToast();
 
-  // Improvement #1: Filtered Trial Subscription state
+  // Filtered & Smart RU Universal Trial Subscription state
   const [clientPreset, setClientPreset] = useState<string>('auto');
+  const [formatOverride, setFormatOverride] = useState<string>('auto');
   const [trialProto, setTrialProto] = useState<string>('all');
-  const [trialRuOnly, setTrialRuOnly] = useState<boolean>(false);
+  const [poolMode, setPoolMode] = useState<'smart_ru' | 'ru' | 'tls_only' | 'all'>('smart_ru');
+  const [subLimit, setSubLimit] = useState<number>(30);
+  const [customSubName, setCustomSubName] = useState<string>('');
   const [dynamicQr, setDynamicQr] = useState<string | null>(null);
+  const [previewOpen, setPreviewOpen] = useState<boolean>(false);
+  const [previewData, setPreviewData] = useState<TrialPreviewResponse | null>(null);
+  const [previewBusy, setPreviewBusy] = useState<boolean>(false);
 
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [secondsLeft, setSecondsLeft] = useState<number>(trial?.secondsRemaining ?? 0);
@@ -161,6 +211,20 @@ export const PublicHomeView: React.FC<Props> = ({
   const [srvRuOnly, setSrvRuOnly] = useState(false);
   const [srvSortAsc, setSrvSortAsc] = useState(true);
   const [probingSample, setProbingSample] = useState(false);
+
+  // Bandwidth Probe state
+  const [bwNodeId, setBwNodeId] = useState<string>('');
+  const [bwNonce, setBwNonce] = useState<number>(0);
+  const bwSectionRef = useRef<HTMLElement | null>(null);
+
+  const launchBandwidthProbeFor = useCallback((nodeId: string) => {
+    setBwNodeId(nodeId);
+    setBwNonce((n) => n + 1);
+    onHaptic?.('light');
+    window.setTimeout(() => {
+      bwSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }, 50);
+  }, [onHaptic]);
 
   // Agent stream filter
   const [streamFilter, setStreamFilter] = useState<'all' | 'thought' | 'action' | 'chat'>('all');
@@ -182,8 +246,17 @@ export const PublicHomeView: React.FC<Props> = ({
       } else {
         setClientPreset('auto');
       }
+      if (action.format && ['auto', 'base64', 'clash', 'sing-box', 'raw'].includes(action.format)) {
+        setFormatOverride(action.format);
+      } else {
+        setFormatOverride('auto');
+      }
       setTrialProto(action.proto || 'all');
-      setTrialRuOnly(action.pool === 'ru');
+      if (action.pool === 'ru') setPoolMode('ru');
+      else if (action.pool === 'all') setPoolMode('all');
+      else if (action.pool === 'tls_only') setPoolMode('tls_only');
+      else setPoolMode('smart_ru');
+
       pushToast('Фильтры из чата применены к пробной подписке и QR.', 'ok');
       window.setTimeout(() => {
         document.getElementById('sec-trial')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -246,11 +319,41 @@ export const PublicHomeView: React.FC<Props> = ({
     if (!trial?.url) return '';
     const params = new URLSearchParams();
     if (clientPreset !== 'auto') params.set('client', clientPreset);
+    if (formatOverride !== 'auto') params.set('format', formatOverride);
     if (trialProto !== 'all') params.set('proto', trialProto);
-    if (trialRuOnly) params.set('pool', 'ru');
+    if (poolMode !== 'smart_ru') params.set('pool', poolMode);
+    if (subLimit !== 30) params.set('limit', String(subLimit));
+    if (customSubName.trim()) params.set('name', customSubName.trim());
     const qs = params.toString();
     return qs ? `${trial.url}?${qs}` : trial.url;
-  }, [trial?.url, clientPreset, trialProto, trialRuOnly]);
+  }, [trial?.url, clientPreset, formatOverride, trialProto, poolMode, subLimit, customSubName]);
+
+  const loadSubscriptionPreview = useCallback(async () => {
+    setPreviewBusy(true);
+    try {
+      const params = new URLSearchParams();
+      if (clientPreset !== 'auto') params.set('client', clientPreset);
+      if (formatOverride !== 'auto') params.set('format', formatOverride);
+      if (trialProto !== 'all') params.set('proto', trialProto);
+      params.set('pool', poolMode);
+      params.set('limit', String(subLimit));
+      if (customSubName.trim()) params.set('name', customSubName.trim());
+      const res = await fetch(`/api/public/trial/preview?${params.toString()}`, { cache: 'no-store' });
+      if (res.ok) {
+        const data = (await res.json()) as TrialPreviewResponse;
+        setPreviewData(data);
+      }
+    } catch {
+      // keep existing preview state on network glitch
+    } finally {
+      setPreviewBusy(false);
+    }
+  }, [clientPreset, formatOverride, trialProto, poolMode, subLimit, customSubName]);
+
+  useEffect(() => {
+    if (!previewOpen) return;
+    void loadSubscriptionPreview();
+  }, [previewOpen, loadSubscriptionPreview]);
 
   // Regenerate QR dynamically when filtered URL differs from default
   useEffect(() => {
@@ -326,7 +429,7 @@ export const PublicHomeView: React.FC<Props> = ({
       onHaptic?.('success');
       pushToast(
         data.probed > 0 && s
-          ? `Проверено ${data.probed} узлов: TLS OK ${s.tlsOk}, TCP OK ${s.tcpOk}, Offline ${s.offline}.`
+          ? `Проверено ${formatRuCount(data.probed, 'узел', 'узла', 'узлов')}: TLS OK ${s.tlsOk}, TCP OK ${s.tcpOk}, Offline ${s.offline}.`
           : 'Пул узлов пока пуст — соберите источники в кабинете.',
         'info'
       );
@@ -343,20 +446,22 @@ export const PublicHomeView: React.FC<Props> = ({
     onHaptic?.('light');
     setAdvisorBusy(true);
     try {
+      const ruFocus = poolMode === 'smart_ru' || poolMode === 'ru';
       const res = await fetch('/api/public/ai/recommend', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          goal: trialRuOnly ? 'Устойчивое подключение и обход белых списков' : 'Минимальный пинг и стабильный TLS',
+          goal: ruFocus ? 'Устойчивое подключение и обход белых списков' : 'Минимальный пинг и стабильный TLS',
           protocol: trialProto,
-          russiaFocused: trialRuOnly,
+          russiaFocused: ruFocus,
         }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data?.error || 'Не удалось подобрать узлы');
       onRecommendationUpdated(data as AiNodeRecommendation);
       onHaptic?.('success');
-      pushToast(`Gemini подобрал ${(data.recommendations || []).length} узл(ов) из реального пула.`, 'ok');
+      const recLen = (data.recommendations || []).length;
+      pushToast(`Gemini подобрал ${formatRuCount(recLen, 'узел', 'узла', 'узлов')} из реального пула.`, 'ok');
     } catch (err: any) {
       onHaptic?.('error');
       pushToast(err?.message || 'Ошибка AI-подбора.', 'err');
@@ -400,29 +505,29 @@ export const PublicHomeView: React.FC<Props> = ({
 
   return (
     <div className="space-y-5 sm:space-y-6">
-      {/* Mobile / Telegram Mini App Quick-Jump Bar */}
-      <div className="lg:hidden sticky top-14 z-20 -mx-4 px-4 py-2 bg-[#F4EBD8]/95 backdrop-blur-sm border-b border-[#174A83]/20 flex items-center gap-1.5 overflow-x-auto font-mono text-[11px]">
+      {/* Mobile / Telegram Mini App Quick-Jump Strip (transparent directly on grid paper) */}
+      <div className="lg:hidden flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1 border-b border-dashed border-[#174A83]/30 font-notes text-sm">
         <button
           onClick={() => scrollToSection('sec-trial')}
-          className="px-2.5 py-1 rounded border border-[#174A83]/35 bg-[#F8F3E9] text-[#174A83] whitespace-nowrap shrink-0 cursor-pointer"
+          className="ink-btn-secondary px-2.5 py-1 whitespace-nowrap shrink-0 cursor-pointer"
         >
           Подписка
         </button>
         <button
           onClick={() => scrollToSection('sec-agent')}
-          className="px-2.5 py-1 rounded border border-[#174A83]/35 bg-[#F8F3E9] text-[#174A83] whitespace-nowrap shrink-0 cursor-pointer"
+          className="ink-btn-secondary px-2.5 py-1 whitespace-nowrap shrink-0 cursor-pointer"
         >
           ИИ-агент
         </button>
         <button
           onClick={() => scrollToSection('sec-servers')}
-          className="px-2.5 py-1 rounded border border-[#174A83]/35 bg-[#F8F3E9] text-[#174A83] whitespace-nowrap shrink-0 cursor-pointer"
+          className="ink-btn-secondary px-2.5 py-1 whitespace-nowrap shrink-0 cursor-pointer"
         >
           Серверы ({servers.length})
         </button>
         <button
           onClick={() => scrollToSection('sec-catalog')}
-          className="px-2.5 py-1 rounded border border-[#174A83]/35 bg-[#F8F3E9] text-[#174A83] whitespace-nowrap shrink-0 cursor-pointer"
+          className="ink-btn-secondary px-2.5 py-1 whitespace-nowrap shrink-0 cursor-pointer"
         >
           Источники ({ALL_REAL_SOURCES.length})
         </button>
@@ -430,13 +535,13 @@ export const PublicHomeView: React.FC<Props> = ({
 
       {/* Telegram Mini App Instant Action Strip */}
       {isMiniApp && (
-        <section className="notebook-card-dashed px-4 py-3 flex flex-wrap items-center justify-between gap-2 font-mono text-xs">
+        <section className="notebook-card-dashed px-4 py-3 flex flex-wrap items-center justify-between gap-2 font-notes text-sm">
           <div className="flex items-center gap-2 min-w-0">
             <Send className="w-3.5 h-3.5 text-[#174A83] shrink-0" />
             <span className="font-semibold text-[#174A83] truncate">
               Telegram Mini App · {authorName}
             </span>
-            <span className="text-[10px] text-[#252525]/60 shrink-0">({miniAppPlatform || 'tg'})</span>
+            <span className="font-mono text-[10px] text-[#252525]/60 shrink-0">({miniAppPlatform || 'tg'})</span>
           </div>
           <div className="flex items-center gap-2 shrink-0">
             {onOpenAiChat && (
@@ -445,26 +550,26 @@ export const PublicHomeView: React.FC<Props> = ({
                   onHaptic?.('light');
                   onOpenAiChat();
                 }}
-                className="inline-flex items-center gap-1 px-2.5 py-1 bg-[#397A55] text-[#F4EBD8] rounded text-[11px] cursor-pointer whitespace-nowrap"
+                className="inline-flex items-center gap-1 px-2.5 py-1 border border-[#397A55] text-[#397A55] rounded font-notes text-sm hover:bg-[#397A55]/10 cursor-pointer whitespace-nowrap"
               >
-                <Sparkles className="w-3 h-3" />
+                <Sparkles className="w-3.5 h-3.5" />
                 ИИ-Чат
               </button>
             )}
             <button
               onClick={() => void copyText('mini_url', effectiveTrialUrl, 'Ссылка подписки скопирована.')}
               disabled={!effectiveTrialUrl}
-              className="inline-flex items-center gap-1 px-2.5 py-1 bg-[#174A83] text-[#F4EBD8] rounded text-[11px] cursor-pointer whitespace-nowrap disabled:opacity-40"
+              className="ink-btn-primary inline-flex items-center gap-1 px-2.5 py-1 text-sm cursor-pointer whitespace-nowrap disabled:opacity-40"
             >
-              <Copy className="w-3 h-3" />
+              <Copy className="w-3.5 h-3.5" />
               Ключ
             </button>
             <button
               onClick={() => void handleShareTrial()}
               disabled={!effectiveTrialUrl}
-              className="inline-flex items-center gap-1 px-2.5 py-1 border border-[#174A83]/45 text-[#174A83] rounded text-[11px] hover:bg-[#174A83]/10 cursor-pointer whitespace-nowrap disabled:opacity-40"
+              className="ink-btn-secondary inline-flex items-center gap-1 px-2.5 py-1 text-sm cursor-pointer whitespace-nowrap disabled:opacity-40"
             >
-              <Share2 className="w-3 h-3" />
+              <Share2 className="w-3.5 h-3.5" />
               Поделиться
             </button>
           </div>
@@ -472,18 +577,29 @@ export const PublicHomeView: React.FC<Props> = ({
       )}
 
       {/* Hero & Live Telemetry Header */}
-      <section className="notebook-card p-5 sm:p-6 space-y-5">
+      <section className="notebook-card p-5 sm:p-6 space-y-5 relative overflow-hidden">
+        <PaperClipCorner className="hidden sm:block w-7 h-10 absolute top-1 right-4 opacity-75 pointer-events-none" />
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-[#174A83]/20 pb-4">
-          <div className="space-y-1 max-w-2xl">
-            <p className="font-script text-sm text-[#174A83]">Открытый диспетчерский лист · Кабинет необязателен</p>
+          <div className="space-y-1.5 max-w-2xl">
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="font-cursive text-base text-[#174A83]">Открытый диспетчерский лист · Кабинет необязателен</p>
+              <InkStampSeal label={`${scheduler?.workerPool?.concurrencyLimit ?? 8}-поточный пул · Топ-30`} tone="blue" />
+            </div>
             <h2 className="font-handwriting text-4xl sm:text-5xl font-bold text-[#174A83] leading-none">
-              NEXUS VPN Intelligence
+              <HandNotation type="highlight" color="rgba(232, 154, 54, 0.32)" strokeWidth={2} padding={[2, 6]}>
+                NEXUS VPN Intelligence
+              </HandNotation>
             </h2>
-            <p className="font-notes text-sm text-[#252525]/80">
-              Фильтруемая 30-минутная подписка, живой поток мыслей и действий ИИ-агента, реальные TCP/TLS пинги и совместные курсоры всех гостей онлайн.
+            <p className="font-notes text-sm text-[#252525]/85">
+              Умная 30-минутная подписка для РФ с приоритетом{' '}
+              <HandNotation type="underline" color="#397A55" strokeWidth={1.6} delayMs={350}>
+                TLS OK
+              </HandNotation>
+              , живые мысли ИИ-агента, реальные TCP/TLS пинги и совместные курсоры всех гостей онлайн.
             </p>
           </div>
-          <div className="hidden sm:flex items-center gap-2 shrink-0">
+          <div className="hidden sm:flex items-center gap-2.5 shrink-0 pr-5">
+            <RuShieldSketch className="w-8 h-8" />
             <AntennaSchematic className="w-14 h-14" />
             <CompassRose className="w-11 h-11" />
           </div>
@@ -530,7 +646,7 @@ export const PublicHomeView: React.FC<Props> = ({
               На странице сейчас
             </div>
             <div className="text-sm font-semibold text-[#174A83] tabular-nums">
-              {onlineCount} {onlineCount === 1 ? 'человек' : 'человек(а)'}
+              {formatRuCount(onlineCount, 'человек', 'человека', 'человек')}
             </div>
             <div className="text-[10px] text-[#252525]/55">
               {wsConnected ? 'WebSocket активен · курсоры видны' : 'Переподключение WS…'}
@@ -550,21 +666,34 @@ export const PublicHomeView: React.FC<Props> = ({
                 Telegram
               </button>
               <span aria-hidden="true">·</span>
-              <span>Фон: {scheduler?.active ? `каждые ${scheduler.intervalMinutes}м` : 'пауза'}</span>
+              <span>
+                Фон: {scheduler?.active ? `${scheduler.intervalMinutes}м · ${scheduler.workerPool?.concurrencyLimit ?? 8}п` : 'пауза'}
+              </span>
             </div>
           </div>
         </div>
       </section>
 
-      {/* 30-Minute Rotating Filtered Trial Subscription + Dynamic QR Code */}
+      {/* Interactive Concurrency Governor & Parallel Background Tasks (20 improvements) */}
+      <WorkerGovernorPanel
+        schedulerStatus={scheduler}
+        onRefreshScheduler={onRefreshOverview}
+        onOpenMiniBrowser={onOpenMiniBrowser}
+      />
+
+      {/* 30-Minute Rotating Smart Universal Trial Subscription + Dynamic QR Code + Live Preview */}
       <section id="sec-trial" className="notebook-card p-5 sm:p-6 scroll-mt-28 lg:scroll-mt-20">
-        <div className="grid grid-cols-1 md:grid-cols-12 gap-6 items-center">
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-6 items-start">
           <div className="md:col-span-8 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <p className="font-script text-sm text-[#174A83]">Автоматическая ротация каждые 30 минут</p>
-                <h3 className="font-handwriting text-3xl font-bold text-[#174A83]">
-                  Пробная подписка (ссылка, фильтры и код)
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="font-script text-sm text-[#174A83]">Ротация каждые 30 мин (+5 мин окно совместимости)</p>
+                  <InkStampSeal label="РФ + TLS OK по умолчанию" tone="green" />
+                </div>
+                <h3 className="font-handwriting text-3xl font-bold text-[#174A83] flex items-center gap-2">
+                  Универсальная ссылка подписки
+                  <HandDrawnArrow className="hidden lg:inline-block w-9 h-5 opacity-75" />
                 </h3>
               </div>
               <div className="flex items-center gap-2 font-mono text-sm text-[#C34438] font-semibold tabular-nums">
@@ -574,25 +703,27 @@ export const PublicHomeView: React.FC<Props> = ({
             </div>
 
             <div className="flex flex-col sm:flex-row gap-3">
-              <div className="border border-[#174A83]/40 bg-[#F4EBD8] px-4 py-2.5 rounded flex items-center justify-between gap-3 sm:w-56 shrink-0">
+              <div className="border border-dashed border-[#174A83]/50 px-4 py-2.5 rounded flex items-center justify-between gap-3 sm:w-52 shrink-0">
                 <div>
-                  <div className="font-mono text-[10px] text-[#252525]/60 uppercase">Код доступа</div>
+                  <div className="font-notes text-xs text-[#252525]/65">Код доступа</div>
                   <div className="font-mono text-xl font-bold tracking-widest text-[#174A83] tabular-nums">
-                    {trial?.shortCode || '—'}
+                    <HandNotation type="circle" color="#C34438" strokeWidth={1.5} padding={[3, 8]} delayMs={450}>
+                      {trial?.shortCode || '—'}
+                    </HandNotation>
                   </div>
                 </div>
                 <button
                   onClick={() => void copyText('code', trial?.shortCode || '', 'Код подписки скопирован.')}
-                  className="p-1.5 text-[#174A83] hover:bg-[#174A83]/10 rounded cursor-pointer"
+                  className="p-2 text-[#174A83] hover:bg-[#174A83]/10 rounded cursor-pointer"
                   title="Скопировать код"
                 >
                   {copiedKey === 'code' ? <Check className="w-4 h-4 text-[#397A55]" /> : <Copy className="w-4 h-4" />}
                 </button>
               </div>
 
-              <div className="flex-1 min-w-0 border border-[#174A83]/40 bg-[#F4EBD8] px-3 py-2.5 rounded flex items-center justify-between gap-2">
+              <div className="flex-1 min-w-0 border border-dashed border-[#174A83]/50 px-3 py-2.5 rounded flex items-center justify-between gap-2">
                 <div className="min-w-0">
-                  <div className="font-mono text-[10px] text-[#252525]/60 uppercase">Ссылка подписки</div>
+                  <div className="font-notes text-xs text-[#252525]/65">Универсальная ссылка</div>
                   <div className="font-mono text-xs text-[#252525] truncate" title={effectiveTrialUrl}>
                     {effectiveTrialUrl || 'Генерация ссылки…'}
                   </div>
@@ -600,7 +731,7 @@ export const PublicHomeView: React.FC<Props> = ({
                 <div className="flex items-center gap-1.5 shrink-0">
                   <button
                     onClick={() => void copyText('url', effectiveTrialUrl, 'Ссылка подписки скопирована.')}
-                    className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-mono bg-[#174A83] text-[#F4EBD8] rounded hover:bg-[#174A83]/90 cursor-pointer shrink-0 whitespace-nowrap"
+                    className="inline-flex items-center gap-1 px-3 py-1.5 text-sm ink-btn-primary cursor-pointer shrink-0 whitespace-nowrap"
                   >
                     {copiedKey === 'url' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                     {copiedKey === 'url' ? 'Скопировано' : 'Копировать'}
@@ -608,7 +739,7 @@ export const PublicHomeView: React.FC<Props> = ({
                   <button
                     onClick={() => void handleShareTrial()}
                     disabled={!effectiveTrialUrl}
-                    className="p-1.5 border border-[#174A83]/40 text-[#174A83] rounded hover:bg-[#174A83]/10 cursor-pointer shrink-0 disabled:opacity-40"
+                    className="p-2 ink-btn-secondary cursor-pointer shrink-0 disabled:opacity-40"
                     title="Поделиться ссылкой"
                     aria-label="Поделиться ссылкой"
                   >
@@ -618,18 +749,35 @@ export const PublicHomeView: React.FC<Props> = ({
               </div>
             </div>
 
-            {/* Client preset + Protocol + RU/Whitelist filter controls */}
-            <div className="space-y-2.5 pt-1 font-mono text-[11px]">
+            {/* Smart Pool + Client Preset + Format + Protocol controls */}
+            <div className="space-y-2.5 pt-1 font-notes text-sm">
               <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-[#252525]/60 mr-1">Клиент:</span>
+                <span className="text-[#252525]/70 mr-1">Режим пула:</span>
+                {POOL_MODES.map((m) => (
+                  <button
+                    key={m.id}
+                    onClick={() => setPoolMode(m.id)}
+                    className={`px-2.5 py-0.5 rounded border cursor-pointer whitespace-nowrap transition-colors ${
+                      poolMode === m.id
+                        ? 'border-[#397A55] text-[#397A55] font-semibold pen-underline'
+                        : 'border-dashed border-[#397A55]/45 text-[#397A55]/85 hover:border-[#397A55]'
+                    }`}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[#252525]/70 mr-1">Клиент:</span>
                 {CLIENT_PRESETS.map((c) => (
                   <button
                     key={c.id}
                     onClick={() => setClientPreset(c.id)}
-                    className={`px-2.5 py-1 rounded border cursor-pointer whitespace-nowrap ${
+                    className={`px-2.5 py-0.5 rounded border cursor-pointer whitespace-nowrap transition-colors ${
                       clientPreset === c.id
-                        ? 'bg-[#174A83] text-[#F4EBD8] border-[#174A83]'
-                        : 'border-[#174A83]/30 text-[#174A83] hover:bg-[#174A83]/10'
+                        ? 'border-[#174A83] text-[#174A83] font-semibold wavy-ink-underline'
+                        : 'border-dashed border-[#174A83]/35 text-[#174A83]/85 hover:border-[#174A83]'
                     }`}
                   >
                     {c.label}
@@ -637,66 +785,167 @@ export const PublicHomeView: React.FC<Props> = ({
                 ))}
               </div>
 
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[#252525]/70 mr-1">Формат:</span>
+                {FORMAT_MODES.map((f) => (
+                  <button
+                    key={f.id}
+                    onClick={() => setFormatOverride(f.id)}
+                    className={`px-2 py-0.5 rounded border cursor-pointer whitespace-nowrap ${
+                      formatOverride === f.id
+                        ? 'border-[#174A83] text-[#174A83] font-semibold pen-underline'
+                        : 'border-dashed border-[#174A83]/35 text-[#174A83]/85 hover:border-[#174A83]'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+                <span className="text-[#252525]/70 ml-2 mr-1">Лимит:</span>
+                {[15, 30, 60].map((lim) => (
+                  <button
+                    key={lim}
+                    onClick={() => setSubLimit(lim)}
+                    className={`px-2 py-0.5 rounded border cursor-pointer font-mono text-xs tabular-nums ${
+                      subLimit === lim
+                        ? 'border-[#174A83] text-[#174A83] font-bold pen-underline'
+                        : 'border-dashed border-[#174A83]/35 text-[#174A83]/85 hover:border-[#174A83]'
+                    }`}
+                  >
+                    {lim}
+                  </button>
+                ))}
+              </div>
+
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-[#252525]/60 mr-1">Протокол:</span>
+                  <span className="text-[#252525]/70 mr-1">Протокол:</span>
                   {TRIAL_PROTOS.map((p) => (
                     <button
                       key={p.id}
                       onClick={() => setTrialProto(p.id)}
                       className={`px-2 py-0.5 rounded border cursor-pointer whitespace-nowrap ${
                         trialProto === p.id
-                          ? 'bg-[#174A83] text-[#F4EBD8] border-[#174A83]'
-                          : 'border-[#174A83]/30 text-[#174A83] hover:bg-[#174A83]/10'
+                          ? 'border-[#174A83] text-[#174A83] font-semibold pen-underline'
+                          : 'border-dashed border-[#174A83]/35 text-[#174A83]/85 hover:border-[#174A83]'
                       }`}
                     >
                       {p.label}
                     </button>
                   ))}
-                  <button
-                    onClick={() => setTrialRuOnly((v) => !v)}
-                    className={`ml-1 px-2.5 py-0.5 rounded border cursor-pointer whitespace-nowrap ${
-                      trialRuOnly
-                        ? 'bg-[#C34438] text-[#F4EBD8] border-[#C34438]'
-                        : 'border-[#C34438]/40 text-[#C34438] hover:bg-[#C34438]/10'
-                    }`}
-                  >
-                    {trialRuOnly ? '✓ РФ / Белые списки' : 'РФ / Белые списки'}
-                  </button>
                 </div>
 
-                <div className="text-[#252525]/65">
-                  {trial && trial.availableNodeCount > 0 ? (
-                    <span>Пул: {trial.availableNodeCount} узлов · проверено: {trial.verifiedNodeCount}</span>
-                  ) : (
-                    <span className="text-[#C34438]">
-                      Пул пуст —{' '}
-                      <button onClick={onOpenCabinet} className="underline cursor-pointer">собрать в кабинете</button>
-                    </span>
+                <div className="flex items-center gap-3">
+                  <div className="text-[#252525]/70">
+                    {trial && trial.availableNodeCount > 0 ? (
+                      <span>
+                        Пул: {formatRuCount(trial.availableNodeCount, 'узел', 'узла', 'узлов')} · TLS/TCP:{' '}
+                        {trial.verifiedNodeCount}
+                      </span>
+                    ) : (
+                      <span className="text-[#C34438]">
+                        Пул пуст —{' '}
+                        <button onClick={onOpenCabinet} className="underline cursor-pointer">
+                          собрать в кабинете
+                        </button>
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    onClick={() => setPreviewOpen((v) => !v)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 ink-btn-secondary rounded cursor-pointer whitespace-nowrap"
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    <span>Предпросмотр</span>
+                    {previewOpen ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                  </button>
+                  {onOpenMiniBrowser && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenMiniBrowser(effectiveTrialUrl)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 border border-[#174A83]/50 text-[#174A83] rounded hover:bg-[#174A83]/10 font-notes text-sm cursor-pointer whitespace-nowrap"
+                      title="Проверить универсальную ссылку во встроенном мини-браузере"
+                    >
+                      <Globe className="w-3.5 h-3.5" />
+                      <span>Тест в браузере</span>
+                    </button>
                   )}
                 </div>
               </div>
             </div>
+
+            {/* Live Universal Subscription Preview & Headers Diagnostics Drawer */}
+            {previewOpen && (
+              <div className="border border-dashed border-[#174A83]/45 rounded p-3.5 space-y-2.5 font-mono text-[11px]">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-dashed border-[#174A83]/25 pb-2">
+                  <div className="flex items-center gap-2 text-[#174A83] font-notes text-sm font-semibold">
+                    <SlidersHorizontal className="w-3.5 h-3.5" />
+                    <span>Диагностика выдачи подписки</span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      value={customSubName}
+                      onChange={(e) => setCustomSubName(e.target.value)}
+                      placeholder="Своё имя профиля…"
+                      className="px-2 py-0.5 border border-dashed border-[#174A83]/45 rounded font-notes text-sm w-40"
+                    />
+                    <button
+                      onClick={() => void loadSubscriptionPreview()}
+                      disabled={previewBusy}
+                      className="font-notes text-sm text-[#174A83] underline cursor-pointer disabled:opacity-50"
+                    >
+                      {previewBusy ? 'Обновляю…' : 'Обновить'}
+                    </button>
+                  </div>
+                </div>
+
+                {previewData ? (
+                  <>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[10px]">
+                      <div>Формат: <strong className="text-[#174A83]">{previewData.resolvedFormat}</strong></div>
+                      <div>Узлов в выдаче: <strong>{previewData.nodeCount}</strong> (TLS: {previewData.tlsOkCount}, РФ: {previewData.ruPoolCount})</div>
+                      <div>ETag: <strong className="truncate">{previewData.etag}</strong></div>
+                      <div>Кэш: <strong className={previewData.cacheHit ? 'text-[#397A55]' : 'text-[#174A83]'}>{previewData.cacheHit ? 'HIT' : 'FRESH'}</strong></div>
+                    </div>
+                    <div className="text-[10px] text-[#252525]/70 space-y-0.5">
+                      <div>
+                        Заголовки: <code>Profile-Update-Interval: {previewData.headersPreview['Profile-Update-Interval']}</code> ·{' '}
+                        <code>Content-Disposition: {previewData.headersPreview['Content-Disposition']}</code>
+                      </div>
+                      <div className="truncate">
+                        <code>Subscription-Userinfo: {previewData.headersPreview['Subscription-Userinfo']}</code>
+                      </div>
+                    </div>
+                    <pre className="p-2 border border-dashed border-[#174A83]/30 rounded text-[10px] overflow-x-auto max-h-36 whitespace-pre-wrap break-all">
+                      {previewData.sampleLines.join('\n') || 'Нет строк для предпросмотра.'}
+                    </pre>
+                  </>
+                ) : (
+                  <div className="font-notes text-sm text-[#252525]/60">Загрузка предпросмотра…</div>
+                )}
+              </div>
+            )}
           </div>
 
-          <div className="md:col-span-4 flex flex-col items-center justify-center gap-2 border-t md:border-t-0 md:border-l border-[#174A83]/20 pt-4 md:pt-0 md:pl-6">
+          <div className="md:col-span-4 flex flex-col items-center justify-center gap-2 border-t md:border-t-0 md:border-l border-dashed border-[#174A83]/25 pt-4 md:pt-0 md:pl-6">
             {dynamicQr || trial?.qrDataUrl ? (
               <img
                 src={dynamicQr || trial?.qrDataUrl}
                 alt="QR-код пробной подписки"
-                className="w-40 h-40 border border-[#174A83]/30 p-1.5 bg-[#F4EBD8] rounded"
+                className="w-40 h-40 border border-dashed border-[#174A83]/45 p-1.5 rounded mix-blend-multiply"
               />
             ) : (
-              <div className="w-40 h-40 border border-dashed border-[#174A83]/30 flex items-center justify-center font-mono text-xs text-[#252525]/50">
+              <div className="w-40 h-40 border border-dashed border-[#174A83]/35 flex items-center justify-center font-notes text-sm text-[#252525]/55">
                 QR…
               </div>
             )}
-            <span className="font-mono text-[10px] text-[#252525]/60 text-center">
-              QR обновляется под выбранный клиент и фильтр
+            <span className="font-notes text-xs text-[#252525]/70 text-center">
+              QR синхронизирован с режимом пула и форматом клиента
             </span>
           </div>
         </div>
       </section>
+
+      <NotebookRuleDivider />
 
       {/* AI Smart Node Advisor Panel (Improvement #7) */}
       <section className="notebook-card p-5 space-y-3">
@@ -706,14 +955,14 @@ export const PublicHomeView: React.FC<Props> = ({
               <Sparkles className="w-4 h-4 text-[#174A83]" />
               Умный подбор лучших узлов (Gemini)
             </h3>
-            <p className="font-mono text-[11px] text-[#252525]/65">
+            <p className="font-notes text-sm text-[#252525]/75">
               Анализирует только реальные активные узлы из текущего пула (без вымышленных адресов) с учётом фильтров пробной подписки.
             </p>
           </div>
           <button
             onClick={() => void handleRunAdvisor()}
             disabled={advisorBusy || !geminiConfigured}
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-mono bg-[#174A83] text-[#F4EBD8] rounded hover:bg-[#174A83]/90 disabled:opacity-40 cursor-pointer whitespace-nowrap shrink-0"
+            className="ink-btn-primary inline-flex items-center gap-2 px-4 py-1.5 text-sm disabled:opacity-40 cursor-pointer whitespace-nowrap shrink-0"
           >
             {advisorBusy ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
             {advisorBusy ? 'Анализирую пул…' : 'Подобрать топ-3 узла'}
@@ -721,23 +970,23 @@ export const PublicHomeView: React.FC<Props> = ({
         </div>
 
         {!geminiConfigured && (
-          <div className="font-mono text-[11px] text-[#C34438]">
+          <div className="font-notes text-xs text-[#C34438]">
             Для запуска AI-подбора добавьте GEMINI_API_KEY в Settings &gt; Secrets.
           </div>
         )}
 
         {recommendation && (
-          <div className="border-t border-[#174A83]/20 pt-3 space-y-3">
-            <p className="font-notes text-sm text-[#252525]">{recommendation.summary}</p>
+          <div className="border-t border-dashed border-[#174A83]/25 pt-3 space-y-3">
+            <p className="font-notes text-base text-[#252525]">{recommendation.summary}</p>
             {recommendation.caveat && (
-              <p className="font-mono text-[11px] text-[#C34438]">{recommendation.caveat}</p>
+              <p className="font-notes text-xs text-[#C34438]">{recommendation.caveat}</p>
             )}
             {recommendation.recommendations.length > 0 && (
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                 {recommendation.recommendations.map((rec, idx) => (
                   <div
                     key={rec.nodeId}
-                    className="border border-[#174A83]/30 bg-[#F4EBD8]/70 p-3 rounded space-y-1.5"
+                    className="border border-dashed border-[#174A83]/45 p-3 rounded space-y-1.5"
                   >
                     <div className="flex items-center justify-between gap-2 font-mono text-xs">
                       <span className="font-semibold text-[#174A83]">
@@ -750,6 +999,13 @@ export const PublicHomeView: React.FC<Props> = ({
                     <div className="font-mono text-xs text-[#252525] truncate" title={`${rec.node.hostname}:${rec.node.port}`}>
                       {rec.node.hostname}:{rec.node.port}
                     </div>
+                    <NodeLatencySparkline
+                      variant="card"
+                      latencyMs={rec.node.latencyMs}
+                      probeStatus={rec.node.probeStatus}
+                      lastChecked={rec.node.lastChecked}
+                      history={rec.node.latencyHistory}
+                    />
                     <p className="font-notes text-xs text-[#252525]/80">{rec.reason}</p>
                     <button
                       onClick={() => void copyText(`rec_${rec.nodeId}`, `${rec.node.hostname}:${rec.node.port}`, 'Адрес узла скопирован.')}
@@ -779,7 +1035,7 @@ export const PublicHomeView: React.FC<Props> = ({
                 Размышления Gemini, планировщик, пробы и события Telegram-бота
               </p>
             </div>
-            <div className="flex items-center gap-1 font-mono text-[11px]">
+            <div className="flex items-center gap-1 font-notes text-sm">
               {([
                 { id: 'all', label: 'Все' },
                 { id: 'thought', label: 'Мысли' },
@@ -789,10 +1045,10 @@ export const PublicHomeView: React.FC<Props> = ({
                 <button
                   key={tab.id}
                   onClick={() => setStreamFilter(tab.id)}
-                  className={`px-2 py-1 rounded cursor-pointer ${
+                  className={`px-2 py-0.5 rounded cursor-pointer border ${
                     streamFilter === tab.id
-                      ? 'bg-[#174A83] text-[#F4EBD8]'
-                      : 'text-[#174A83] hover:bg-[#174A83]/10'
+                      ? 'border-[#174A83] text-[#174A83] font-semibold pen-underline'
+                      : 'border-transparent text-[#174A83]/80 hover:border-dashed hover:border-[#174A83]/40'
                   }`}
                 >
                   {tab.label}
@@ -871,17 +1127,17 @@ export const PublicHomeView: React.FC<Props> = ({
               <button
                 onClick={() => void handleProbeSample()}
                 disabled={probingSample || servers.length === 0}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-mono border border-[#397A55] text-[#397A55] rounded hover:bg-[#397A55] hover:text-[#F4EBD8] disabled:opacity-40 cursor-pointer whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-sm font-notes border border-[#397A55] text-[#397A55] rounded hover:bg-[#397A55]/10 disabled:opacity-40 cursor-pointer whitespace-nowrap"
               >
                 <Zap className={`w-3.5 h-3.5 ${probingSample ? 'animate-pulse' : ''}`} />
-                {probingSample ? 'Проверяю…' : 'Проверить 5 узлов'}
+                {probingSample ? 'Проверяю…' : 'Проверить 8 узлов'}
               </button>
               <button
                 onClick={() => {
                   void onRefreshOverview();
                   void measurePing();
                 }}
-                className="inline-flex items-center gap-1 text-xs font-mono text-[#174A83] underline cursor-pointer"
+                className="inline-flex items-center gap-1 text-sm font-notes text-[#174A83] underline cursor-pointer"
               >
                 <RefreshCw className="w-3 h-3" />
                 Обновить
@@ -890,20 +1146,20 @@ export const PublicHomeView: React.FC<Props> = ({
           </div>
 
           {/* Search & Filter Toolbar */}
-          <div className="flex flex-col sm:flex-row gap-2 font-mono text-xs">
+          <div className="flex flex-col sm:flex-row gap-2 font-notes text-sm">
             <div className="relative flex-1 min-w-0">
               <Search className="w-3.5 h-3.5 text-[#174A83]/60 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 value={srvSearch}
                 onChange={(e) => setSrvSearch(e.target.value)}
                 placeholder="Поиск по хосту, стране, метке…"
-                className="w-full pl-8 pr-3 py-1.5 bg-[#F4EBD8] border border-[#174A83]/35 rounded focus:outline-none focus:border-[#174A83]"
+                className="w-full pl-8 pr-3 py-1.5 border border-dashed border-[#174A83]/45 rounded focus:outline-none focus:border-[#174A83]"
               />
             </div>
             <select
               value={srvProto}
               onChange={(e) => setSrvProto(e.target.value)}
-              className="px-2.5 py-1.5 bg-[#F4EBD8] border border-[#174A83]/35 rounded"
+              className="px-2.5 py-1.5 border border-dashed border-[#174A83]/45 rounded"
             >
               <option value="all">Все протоколы</option>
               <option value="vless">VLESS</option>
@@ -915,7 +1171,7 @@ export const PublicHomeView: React.FC<Props> = ({
             <select
               value={srvStatus}
               onChange={(e) => setSrvStatus(e.target.value as any)}
-              className="px-2.5 py-1.5 bg-[#F4EBD8] border border-[#174A83]/35 rounded"
+              className="px-2.5 py-1.5 border border-dashed border-[#174A83]/45 rounded"
             >
               <option value="all">Все статусы</option>
               <option value="verified">TLS OK</option>
@@ -926,8 +1182,8 @@ export const PublicHomeView: React.FC<Props> = ({
               onClick={() => setSrvRuOnly((v) => !v)}
               className={`px-2.5 py-1.5 rounded border cursor-pointer whitespace-nowrap ${
                 srvRuOnly
-                  ? 'bg-[#C34438] text-[#F4EBD8] border-[#C34438]'
-                  : 'border-[#C34438]/40 text-[#C34438] hover:bg-[#C34438]/10'
+                  ? 'border-[#C34438] text-[#C34438] font-semibold wavy-ink-underline-red'
+                  : 'border-dashed border-[#C34438]/45 text-[#C34438]/85 hover:border-[#C34438]'
               }`}
             >
               {srvRuOnly ? '✓ RU-пул' : 'RU-пул'}
@@ -942,6 +1198,7 @@ export const PublicHomeView: React.FC<Props> = ({
                   <th className="py-2 px-2">Хост / узел</th>
                   <th className="py-2 px-2">Страна</th>
                   <th className="py-2 px-2">Статус</th>
+                  <th className="py-2 px-2 hidden sm:table-cell">График RTT</th>
                   <th className="py-2 px-2 text-right">
                     <button
                       onClick={() => setSrvSortAsc((v) => !v)}
@@ -960,6 +1217,13 @@ export const PublicHomeView: React.FC<Props> = ({
                   <td className="py-2 px-2">NEXUS Control API (текущий сервер)</td>
                   <td className="py-2 px-2">CLOUD</td>
                   <td className="py-2 px-2 text-[#397A55]">online</td>
+                  <td className="py-2 px-2 hidden sm:table-cell">
+                    <NodeLatencySparkline
+                      variant="compact"
+                      latencyMs={httpRttMs || 0}
+                      probeStatus={httpRttMs !== null ? 'handshake_ok' : 'untested'}
+                    />
+                  </td>
                   <td className="py-2 px-2 text-right tabular-nums font-semibold">
                     {httpRttMs !== null ? `${httpRttMs} ms` : '—'}
                   </td>
@@ -967,7 +1231,7 @@ export const PublicHomeView: React.FC<Props> = ({
                 </tr>
                 {filteredServers.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="py-6 px-2 text-center font-notes text-sm text-[#252525]/60">
+                    <td colSpan={7} className="py-6 px-2 text-center font-notes text-sm text-[#252525]/60">
                       {servers.length === 0
                         ? 'VPN-узлы пока не добавлены в серверный пул. Реальные серверы появятся после сбора источников.'
                         : 'По заданным фильтрам серверы не найдены.'}
@@ -975,9 +1239,17 @@ export const PublicHomeView: React.FC<Props> = ({
                   </tr>
                 ) : (
                   filteredServers.map((srv) => (
-                    <tr key={srv.id} className="hover:bg-[#E89A36]/10">
+                    <tr
+                      key={srv.id}
+                      className={`hover:bg-[#E89A36]/10 ${srv.probeStatus === 'offline' ? 'opacity-70' : ''}`}
+                    >
                       <td className="py-2 px-2 uppercase font-semibold">{srv.protocol}</td>
-                      <td className="py-2 px-2 truncate max-w-[200px]" title={`${srv.hostname}:${srv.port}`}>
+                      <td
+                        className={`py-2 px-2 truncate max-w-[200px] ${
+                          srv.probeStatus === 'offline' ? 'ink-strike-red' : ''
+                        }`}
+                        title={`${srv.hostname}:${srv.port}`}
+                      >
                         {srv.label || `${srv.hostname}:${srv.port}`}
                       </td>
                       <td className="py-2 px-2">
@@ -999,23 +1271,46 @@ export const PublicHomeView: React.FC<Props> = ({
                       >
                         {srv.probeStatus}
                       </td>
+                      <td className="py-2 px-2 hidden sm:table-cell">
+                        <NodeLatencySparkline
+                          variant="compact"
+                          latencyMs={srv.latencyMs}
+                          probeStatus={srv.probeStatus}
+                          lastChecked={srv.lastChecked}
+                          history={srv.latencyHistory}
+                        />
+                      </td>
                       <td className="py-2 px-2 text-right tabular-nums">
                         {srv.latencyMs > 0 ? `${srv.latencyMs} ms` : '—'}
                       </td>
-                      <td className="py-2 px-1 text-right">
-                        <button
-                          onClick={() =>
-                            void copyText(`srv_${srv.id}`, `${srv.hostname}:${srv.port}`, `Скопировано ${srv.hostname}:${srv.port}`)
-                          }
-                          className="p-1 text-[#174A83] hover:bg-[#174A83]/10 rounded cursor-pointer"
-                          title="Скопировать host:port"
-                        >
-                          {copiedKey === `srv_${srv.id}` ? (
-                            <Check className="w-3.5 h-3.5 text-[#397A55]" />
-                          ) : (
-                            <Copy className="w-3.5 h-3.5" />
-                          )}
-                        </button>
+                      <td className="py-2 px-1 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-0.5">
+                          <button
+                            type="button"
+                            onClick={() => launchBandwidthProbeFor(srv.id)}
+                            className={`p-1 rounded cursor-pointer ${
+                              bwNodeId === srv.id
+                                ? 'bg-[#C34438]/15 text-[#C34438]'
+                                : 'text-[#C34438]/80 hover:bg-[#C34438]/10 hover:text-[#C34438]'
+                            }`}
+                            title="Запустить Bandwidth Probe (график пиковой скорости)"
+                          >
+                            <Gauge className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            onClick={() =>
+                              void copyText(`srv_${srv.id}`, `${srv.hostname}:${srv.port}`, `Скопировано ${srv.hostname}:${srv.port}`)
+                            }
+                            className="p-1 text-[#174A83] hover:bg-[#174A83]/10 rounded cursor-pointer"
+                            title="Скопировать host:port"
+                          >
+                            {copiedKey === `srv_${srv.id}` ? (
+                              <Check className="w-3.5 h-3.5 text-[#397A55]" />
+                            ) : (
+                              <Copy className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   ))
@@ -1025,29 +1320,67 @@ export const PublicHomeView: React.FC<Props> = ({
           </div>
         </div>
 
-        {/* Online visitors & cursors legend */}
+        {/* Online visitors & real-time cursors controls */}
         <div className="lg:col-span-4 notebook-card p-5 space-y-3">
-          <h3 className="font-handwriting text-2xl font-bold text-[#174A83] flex items-center gap-2">
-            <Users className="w-4 h-4" />
-            Гости на странице ({onlineCount})
-          </h3>
-          <p className="font-notes text-xs text-[#252525]/70">
-            Двигайте мышь — все открывшие страницу видят курсоры друг друга в реальном времени через WebSocket.
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="font-handwriting text-2xl font-bold text-[#174A83] flex items-center gap-2">
+              <Users className="w-4 h-4" />
+              Гости онлайн ({onlineCount})
+            </h3>
+            <span className="font-mono text-[10px] text-[#252525]/60">
+              {wsConnected ? 'WS OK' : 'WS…'}
+            </span>
+          </div>
+          <p className="font-notes text-sm text-[#252525]/75 leading-snug">
+            Двигайте курсор или нажимайте на экран — все гости видят перья, чернильные следы и круги кликов в реальном времени.
           </p>
-          <div className="divide-y divide-[#174A83]/15 max-h-[300px] overflow-y-auto font-mono text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            {onToggleCursors && (
+              <button
+                onClick={() => {
+                  onHaptic?.('light');
+                  onToggleCursors();
+                }}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-sm font-notes rounded border cursor-pointer ${
+                  cursorsEnabled
+                    ? 'border-[#174A83] text-[#174A83] pen-underline'
+                    : 'border-dashed border-[#174A83]/35 text-[#252525]/65'
+                }`}
+              >
+                <MousePointer2 className="w-3.5 h-3.5" />
+                {cursorsEnabled ? 'Курсоры вкл' : 'Курсоры выкл'}
+              </button>
+            )}
+            {onSendCursorWave && (
+              <button
+                onClick={() => {
+                  onHaptic?.('light');
+                  onSendCursorWave();
+                  pushToast('Отправлен чернильный отклик всем гостям онлайн.', 'info');
+                }}
+                disabled={!wsConnected}
+                className="ink-btn-secondary inline-flex items-center gap-1 px-2.5 py-1 text-sm disabled:opacity-40 cursor-pointer"
+              >
+                <Radio className="w-3.5 h-3.5" />
+                Подать сигнал
+              </button>
+            )}
+          </div>
+          <div className="divide-y divide-dashed divide-[#174A83]/20 max-h-[260px] overflow-y-auto font-notes text-sm">
             {presenceUsers.map((u) => (
               <div key={u.id} className="py-2 flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 min-w-0">
                   <span
-                    className="w-2.5 h-2.5 rounded-full shrink-0"
+                    className="w-2.5 h-2.5 rounded-full shrink-0 ring-1 ring-offset-1 ring-[#F4EBD8]"
                     style={{ backgroundColor: u.color }}
+                    aria-hidden="true"
                   />
-                  <span className="truncate font-medium text-[#252525]">
+                  <span className="truncate text-[#252525]" style={{ color: u.id === selfId ? '#174A83' : undefined }}>
                     {u.displayName}
                     {u.id === selfId ? ' (вы)' : ''}
                   </span>
                 </div>
-                <span className="text-[10px] text-[#252525]/60 shrink-0">
+                <span className="font-mono text-[10px] text-[#252525]/60 shrink-0">
                   {u.countryCode !== 'UNK' ? u.countryCode : '—'}
                   {u.authType === 'telegram' ? ' · TG' : u.authType === 'google' ? ' · G' : ''}
                 </span>
@@ -1055,6 +1388,17 @@ export const PublicHomeView: React.FC<Props> = ({
             ))}
           </div>
         </div>
+      </section>
+
+      {/* Bandwidth Probe Module with Peak Speed Recharts Graph */}
+      <section id="sec-bandwidth-probe" ref={bwSectionRef} className="scroll-mt-28 lg:scroll-mt-20">
+        <BandwidthProbePanel
+          nodes={servers}
+          selectedNodeId={bwNodeId || servers[0]?.id || ''}
+          onSelectNodeId={setBwNodeId}
+          autoRunNonce={bwNonce}
+          onTestCompleted={() => void onRefreshOverview()}
+        />
       </section>
 
       {/* Verified Real GitHub Sources Catalog (Public Preview) */}
@@ -1065,17 +1409,17 @@ export const PublicHomeView: React.FC<Props> = ({
             <h3 className="font-handwriting text-2xl font-bold text-[#174A83]">
               Каталог реальных источников GitHub ({ALL_REAL_SOURCES.length})
             </h3>
-            <p className="font-mono text-[11px] text-[#252525]/65">
+            <p className="font-notes text-sm text-[#252525]/70">
               {RUSSIA_WHITELIST_SOURCES.length} для РФ и обхода белых списков · {GLOBAL_GITHUB_SOURCES.length} глобальных
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-2 font-mono text-xs">
+          <div className="flex flex-wrap items-center gap-2 font-notes text-sm">
             <button
               onClick={() => setCatalogFilter('russia_whitelist')}
               className={`px-3 py-1 rounded border cursor-pointer ${
                 catalogFilter === 'russia_whitelist'
-                  ? 'bg-[#C34438] text-[#F4EBD8] border-[#C34438]'
-                  : 'border-[#C34438]/40 text-[#C34438] hover:bg-[#C34438]/10'
+                  ? 'border-[#C34438] text-[#C34438] font-semibold wavy-ink-underline-red'
+                  : 'border-dashed border-[#C34438]/45 text-[#C34438]/85 hover:border-[#C34438]'
               }`}
             >
               РФ / Белые списки ({RUSSIA_WHITELIST_SOURCES.length})
@@ -1084,8 +1428,8 @@ export const PublicHomeView: React.FC<Props> = ({
               onClick={() => setCatalogFilter('global')}
               className={`px-3 py-1 rounded border cursor-pointer ${
                 catalogFilter === 'global'
-                  ? 'bg-[#174A83] text-[#F4EBD8] border-[#174A83]'
-                  : 'border-[#174A83]/40 text-[#174A83] hover:bg-[#174A83]/10'
+                  ? 'border-[#174A83] text-[#174A83] font-semibold wavy-ink-underline'
+                  : 'border-dashed border-[#174A83]/40 text-[#174A83]/85 hover:border-[#174A83]'
               }`}
             >
               Global ({GLOBAL_GITHUB_SOURCES.length})
@@ -1093,7 +1437,7 @@ export const PublicHomeView: React.FC<Props> = ({
           </div>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 font-mono text-xs">
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 font-notes text-sm">
           {(catalogFilter === 'russia_whitelist' ? RUSSIA_WHITELIST_SOURCES : GLOBAL_GITHUB_SOURCES)
             .slice(0, catalogExpanded ? 50 : 9)
             .map((entry) => (
@@ -1102,11 +1446,11 @@ export const PublicHomeView: React.FC<Props> = ({
                 href={entry.url}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="border border-[#174A83]/25 bg-[#F4EBD8]/70 p-3 rounded hover:border-[#174A83] transition-colors space-y-1 block"
+                className="border border-dashed border-[#174A83]/40 p-3 rounded hover:border-[#174A83] hover:border-solid transition-colors space-y-1 block"
               >
                 <div className="font-semibold text-[#174A83] truncate">{entry.name}</div>
-                <div className="font-notes text-xs text-[#252525]/80 line-clamp-2">{entry.description}</div>
-                <div className="text-[10px] text-[#252525]/50 truncate">{entry.repo}</div>
+                <div className="font-notes text-sm text-[#252525]/80 line-clamp-2">{entry.description}</div>
+                <div className="font-mono text-[10px] text-[#252525]/55 truncate">{entry.repo}</div>
               </a>
             ))}
         </div>
@@ -1127,6 +1471,11 @@ export const PublicHomeView: React.FC<Props> = ({
             Импортировать и собрать в кабинете →
           </button>
         </div>
+      </section>
+
+      {/* Interactive Handwritten Margin Scratchpad (Perfect-Freehand) */}
+      <section aria-label="Поля тетради для рукописных заметок">
+        <MarginScratchpad />
       </section>
     </div>
   );

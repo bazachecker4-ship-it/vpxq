@@ -9,8 +9,18 @@ import type {
   Subscription,
   SystemSettings,
   VpnNode,
-} from '../types/index.js';
-import { ALL_REAL_SOURCES, catalogEntryToSource } from '../data/realSourcesCatalog.js';
+} from '../types/index.ts';
+import { ALL_REAL_SOURCES, RUSSIA_WHITELIST_SOURCES, catalogEntryToSource } from '../data/realSourcesCatalog.ts';
+
+const RU_SOURCE_IDS = new Set(RUSSIA_WHITELIST_SOURCES.map((s) => s.id));
+
+export interface SourceFetchMeta {
+  etag?: string;
+  lastModified?: string;
+  consecutiveErrors: number;
+  nextAllowedAt: number;
+  lastContentHash?: string;
+}
 
 /**
  * In-memory runtime cache and SSE event bus for backend compute workers.
@@ -19,6 +29,7 @@ import { ALL_REAL_SOURCES, catalogEntryToSource } from '../data/realSourcesCatal
  */
 export class NexusStorage {
   public sources: Map<string, Source> = new Map();
+  public sourceFetchMeta: Map<string, SourceFetchMeta> = new Map();
   public sourceRuns: SourceRun[] = [];
   public nodes: Map<string, VpnNode> = new Map();
   public quarantineItems: QuarantineItem[] = [];
@@ -29,13 +40,18 @@ export class NexusStorage {
   public auditLogs: AuditLog[] = [];
   public settings: SystemSettings;
 
+  public poolVersion = 1;
+  private cachedTop30Version = -1;
+  private cachedTop30All: VpnNode[] = [];
+  private cachedTop30Ru: VpnNode[] = [];
+
   private sseClients: Set<(data: string) => void> = new Set();
 
   constructor() {
     this.settings = {
       id: 'global_settings',
-      autoHealEnabled: false,
-      probeIntervalMinutes: 15,
+      autoHealEnabled: true,
+      probeIntervalMinutes: 10,
       maxNodesPerSubscription: 30,
       maxFetchBytes: 2 * 1024 * 1024,
       rankingWeights: {
@@ -52,6 +68,99 @@ export class NexusStorage {
 
     this.initializeAgents();
     this.initializeRealSources();
+  }
+
+  public markPoolMutated() {
+    this.poolVersion += 1;
+  }
+
+  public isNodeRuWhitelist(node: VpnNode): boolean {
+    if (RU_SOURCE_IDS.has(node.sourceId)) return true;
+    return (node.sourceIds || []).some((sid) => RU_SOURCE_IDS.has(sid));
+  }
+
+  /**
+   * Rebuilds and caches materialized Top-30 slices only when `poolVersion` changed.
+   * Ensures host/IP diversity so Top-30 is not monopolized by identical endpoints.
+   */
+  public getMaterializedTop30(ruPriority: boolean = true): VpnNode[] {
+    if (this.cachedTop30Version !== this.poolVersion) {
+      this.rebuildTop30Indexes();
+    }
+    return ruPriority ? this.cachedTop30Ru : this.cachedTop30All;
+  }
+
+  private rebuildTop30Indexes() {
+    const usable = Array.from(this.nodes.values()).filter((n) => n.probeStatus !== 'offline');
+
+    const statusWeight = (s: VpnNode['probeStatus']) =>
+      s === 'tunnel_ok' ? 4 : s === 'handshake_ok' ? 3 : s === 'reachable' ? 2 : 1;
+
+    const pickDiverseTop = (list: VpnNode[], maxCount: number): VpnNode[] => {
+      const result: VpnNode[] = [];
+      const hostCounts = new Map<string, number>();
+      const overflow: VpnNode[] = [];
+
+      for (const n of list) {
+        const hostKey = n.hostname.toLowerCase();
+        const used = hostCounts.get(hostKey) || 0;
+        if (used < 2) {
+          hostCounts.set(hostKey, used + 1);
+          result.push(n);
+          if (result.length >= maxCount) return result;
+        } else {
+          overflow.push(n);
+        }
+      }
+
+      for (const n of overflow) {
+        if (result.length >= maxCount) break;
+        result.push(n);
+      }
+      return result;
+    };
+
+    const sortedAll = [...usable].sort((a, b) => {
+      const diff = statusWeight(b.probeStatus) - statusWeight(a.probeStatus);
+      if (diff !== 0) return diff;
+      const latA = a.latencyMs > 0 ? a.latencyMs : 99999;
+      const latB = b.latencyMs > 0 ? b.latencyMs : 99999;
+      return latA - latB;
+    });
+
+    const sortedRuFirst = [...usable].sort((a, b) => {
+      const ruA = this.isNodeRuWhitelist(a) ? 1 : 0;
+      const ruB = this.isNodeRuWhitelist(b) ? 1 : 0;
+      const scoreA = statusWeight(a.probeStatus) * 2 + ruA;
+      const scoreB = statusWeight(b.probeStatus) * 2 + ruB;
+      if (scoreB !== scoreA) return scoreB - scoreA;
+      const latA = a.latencyMs > 0 ? a.latencyMs : 99999;
+      const latB = b.latencyMs > 0 ? b.latencyMs : 99999;
+      return latA - latB;
+    });
+
+    this.cachedTop30All = pickDiverseTop(sortedAll, 30);
+    this.cachedTop30Ru = pickDiverseTop(sortedRuFirst, 30);
+    this.cachedTop30Version = this.poolVersion;
+  }
+
+  /**
+   * Prunes dead offline nodes when pool exceeds maxRetained so memory stays bounded.
+   */
+  public pruneOfflineNodes(maxRetained: number = 2400): number {
+    if (this.nodes.size <= maxRetained) return 0;
+    const offline = Array.from(this.nodes.values())
+      .filter((n) => n.probeStatus === 'offline')
+      .sort((a, b) => (a.lastChecked || '').localeCompare(b.lastChecked || ''));
+
+    let removed = 0;
+    for (const n of offline) {
+      if (this.nodes.size <= maxRetained) break;
+      this.nodes.delete(n.id);
+      removed++;
+    }
+    if (removed > 0) this.markPoolMutated();
+    return removed;
   }
 
   private initializeRealSources() {
@@ -110,14 +219,14 @@ export class NexusStorage {
     const now = '';
     const agentSpecs: Array<{ id: string; code: string; name: string; task: string; phase: string; status: Agent['status'] }> = [
       { id: 'agent_1', code: 'SOURCE_HUNTER', name: 'Source Hunter', task: 'Search public GitHub repositories for open VPN configuration lists (read-only API).', phase: 'PHASE 2', status: 'idle' },
-      { id: 'agent_2', code: 'COLLECTOR', name: 'Collector', task: 'Fetch raw payloads via SSRF-guarded HTTP/HTTPS with byte limits and format detection.', phase: 'PHASE 2', status: 'idle' },
-      { id: 'agent_3', code: 'PARSER', name: 'Multi-Protocol Parser', task: 'Parse VLESS, VMess, Trojan, Shadowsocks, Hysteria2, SOCKS5, HTTP, WireGuard, Clash YAML, and sing-box JSON.', phase: 'PHASE 2', status: 'idle' },
-      { id: 'agent_4', code: 'PROBE', name: 'Endpoint Prober', task: 'Run DNS, TCP connectivity, and TLS handshake checks (does not claim full VPN tunneling).', phase: 'PHASE 3', status: 'idle' },
+      { id: 'agent_2', code: 'COLLECTOR', name: 'Collector', task: 'Fetch raw payloads via SSRF-guarded HTTP/HTTPS with ETag 304 cache and 8-thread pool.', phase: 'PHASE 2', status: 'idle' },
+      { id: 'agent_3', code: 'PARSER', name: 'Multi-Protocol Parser', task: 'Chunked non-blocking parser for VLESS, VMess, Trojan, SS, Hysteria2, Clash, sing-box.', phase: 'PHASE 2', status: 'idle' },
+      { id: 'agent_4', code: 'PROBE', name: 'Endpoint Prober', task: 'Run 8-thread parallel DNS, TCP, and TLS handshake checks with per-host lock.', phase: 'PHASE 3', status: 'idle' },
       { id: 'agent_5', code: 'NETWORK_INTEL', name: 'Network Intelligence', task: 'Analyze historical probe series and failure trends.', phase: 'PHASE 4', status: 'not_implemented' },
-      { id: 'agent_6', code: 'RANKING_ENGINE', name: 'Ranking Engine', task: 'Calculate weighted scores with confidence reduction for missing probe data.', phase: 'PHASE 3', status: 'idle' },
+      { id: 'agent_6', code: 'RANKING_ENGINE', name: 'Ranking Engine', task: 'Calculate weighted scores and maintain materialized Top-30 pool index.', phase: 'PHASE 3', status: 'idle' },
       { id: 'agent_7', code: 'PERSONAL_ROUTER', name: 'Personal Router', task: 'Build personalized pools per region, client format, and profile limits.', phase: 'PHASE 5', status: 'not_implemented' },
-      { id: 'agent_8', code: 'MONITORING', name: 'Continuous Monitor', task: 'Scheduled background re-probing via Cloud Run Jobs / Scheduler.', phase: 'PHASE 4', status: 'not_implemented' },
-      { id: 'agent_9', code: 'SELF_HEALING', name: 'Self-Healing Engine', task: 'Automatically rotate degraded nodes out of subscription pools and keep history.', phase: 'PHASE 4', status: 'not_implemented' },
+      { id: 'agent_8', code: 'MONITORING', name: 'Continuous Monitor', task: 'Scheduled background re-probing via Cloud Run Jobs / Scheduler.', phase: 'PHASE 4', status: 'idle' },
+      { id: 'agent_9', code: 'SELF_HEALING', name: 'Self-Healing Engine', task: 'Automatically rotate degraded nodes out of Top-30 subscription pool.', phase: 'PHASE 4', status: 'idle' },
       { id: 'agent_10', code: 'AI_ASSISTANT', name: 'Gemini AI Assistant', task: 'Read-only network diagnostics and configuration analysis via server-side Gemini API.', phase: 'PHASE 1+', status: 'idle' },
     ];
 

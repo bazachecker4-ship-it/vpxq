@@ -78,7 +78,7 @@ export const AgentsView: React.FC<{
               <button
                 onClick={() => runAgent(ag)}
                 disabled={!isAdmin || ag.status === 'not_implemented' || busyId === ag.id}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-mono border border-[#174A83] text-[#174A83] rounded hover:bg-[#174A83] hover:text-[#F4EBD8] disabled:opacity-40 cursor-pointer"
+                className="ink-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-sm disabled:opacity-40 cursor-pointer"
               >
                 {busyId === ag.id ? <RefreshCw className="w-3 h-3 animate-spin" /> : <Play className="w-3 h-3" />}
                 {ag.status === 'not_implemented' ? 'Pending Phase' : 'Run'}
@@ -149,12 +149,12 @@ export const AiControlView: React.FC<{
           onChange={(e) => setPrompt(e.target.value)}
           rows={3}
           placeholder="Спросите о состоянии источников, качестве парсинга, карантине или архитектуре..."
-          className="w-full px-3 py-2 text-xs font-mono bg-[#F4EBD8] border border-[#174A83]/40 rounded focus:outline-none focus:border-[#174A83]"
+          className="w-full px-3 py-2 text-sm font-notes border border-dashed border-[#174A83]/50 rounded focus:outline-none focus:border-[#174A83]"
         />
         <button
           type="submit"
           disabled={!isAdmin || loading || !prompt.trim()}
-          className="inline-flex items-center gap-2 px-4 py-2 text-xs font-mono bg-[#174A83] text-[#F4EBD8] rounded hover:bg-[#174A83]/90 disabled:opacity-40 cursor-pointer"
+          className="ink-btn-primary inline-flex items-center gap-2 px-4 py-1.5 text-sm disabled:opacity-40 cursor-pointer"
         >
           {loading ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
           Analyze Real Data
@@ -200,7 +200,7 @@ export const MonitoringView: React.FC<{
         <select
           value={severityFilter}
           onChange={(e) => setSeverityFilter(e.target.value)}
-          className="px-3 py-2 text-xs font-mono bg-[#F4EBD8] border border-[#174A83]/40 rounded"
+          className="px-3 py-2 text-sm font-notes border border-dashed border-[#174A83]/50 rounded"
         >
           <option value="all">All Severities</option>
           <option value="info">info</option>
@@ -273,8 +273,8 @@ export const SettingsView: React.FC<{
   actorUid: string;
   onSaved: () => Promise<void>;
 }> = ({ settings, scheduler, isAdmin, actorEmail, actorUid, onSaved }) => {
-  const [autoHealEnabled, setAutoHealEnabled] = useState(settings?.autoHealEnabled ?? false);
-  const [probeIntervalMinutes, setProbeIntervalMinutes] = useState(settings?.probeIntervalMinutes ?? 15);
+  const [autoHealEnabled, setAutoHealEnabled] = useState(settings?.autoHealEnabled ?? true);
+  const [probeIntervalMinutes, setProbeIntervalMinutes] = useState(settings?.probeIntervalMinutes ?? 10);
   const [maxNodesPerSubscription, setMaxNodesPerSubscription] = useState(settings?.maxNodesPerSubscription ?? 30);
   const [maxFetchBytes, setMaxFetchBytes] = useState(settings?.maxFetchBytes ?? 2 * 1024 * 1024);
   const [saving, setSaving] = useState(false);
@@ -348,7 +348,7 @@ export const SettingsView: React.FC<{
               value={probeIntervalMinutes}
               onChange={(e) => setProbeIntervalMinutes(Number(e.target.value))}
               disabled={!isAdmin}
-              className="w-full px-3 py-2 bg-[#F4EBD8] border border-[#174A83]/40 rounded tabular-nums"
+              className="w-full px-3 py-2 border border-dashed border-[#174A83]/50 rounded tabular-nums"
             />
           </label>
           <label className="block space-y-1 font-mono text-xs">
@@ -360,7 +360,7 @@ export const SettingsView: React.FC<{
               value={maxNodesPerSubscription}
               onChange={(e) => setMaxNodesPerSubscription(Number(e.target.value))}
               disabled={!isAdmin}
-              className="w-full px-3 py-2 bg-[#F4EBD8] border border-[#174A83]/40 rounded tabular-nums"
+              className="w-full px-3 py-2 border border-dashed border-[#174A83]/50 rounded tabular-nums"
             />
           </label>
           <label className="block space-y-1 font-mono text-xs">
@@ -372,7 +372,7 @@ export const SettingsView: React.FC<{
               value={maxFetchBytes}
               onChange={(e) => setMaxFetchBytes(Number(e.target.value))}
               disabled={!isAdmin}
-              className="w-full px-3 py-2 bg-[#F4EBD8] border border-[#174A83]/40 rounded tabular-nums"
+              className="w-full px-3 py-2 border border-dashed border-[#174A83]/50 rounded tabular-nums"
             />
           </label>
         </div>
@@ -380,7 +380,7 @@ export const SettingsView: React.FC<{
         <button
           type="submit"
           disabled={!isAdmin || saving}
-          className="inline-flex items-center gap-2 px-4 py-2 text-xs font-mono bg-[#174A83] text-[#F4EBD8] rounded hover:bg-[#174A83]/90 disabled:opacity-40 cursor-pointer"
+          className="inline-flex items-center gap-2 px-4 py-2 text-xs font-mono ink-btn-primary rounded disabled:opacity-40 cursor-pointer"
         >
           <Save className="w-3.5 h-3.5" />
           Save Settings
@@ -395,7 +395,7 @@ export const SettingsView: React.FC<{
         <div className="flex justify-between">
           <span>In-Container Background Scheduler</span>
           <span className={scheduler?.active ? 'text-[#397A55]' : 'text-[#E89A36]'}>
-            {scheduler?.active ? `ACTIVE (${scheduler.intervalMinutes}m)` : 'PAUSED'}
+            {scheduler?.active ? `ACTIVE (${scheduler.intervalMinutes}m · ${scheduler.workerPool?.concurrencyLimit ?? 8} threads)` : 'PAUSED'}
           </span>
         </div>
         <div className="flex justify-between"><span>Cloud Run Jobs / External Worker</span><span className="text-[#C34438]">NOT CONFIGURED</span></div>

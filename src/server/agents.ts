@@ -3,15 +3,16 @@ import {
   ALL_REAL_SOURCES,
   GLOBAL_GITHUB_SOURCES,
   RUSSIA_WHITELIST_SOURCES,
-} from '../data/realSourcesCatalog.js';
-import type { QuarantineItem, Source, SourceRun } from '../types/index.js';
-import { safeFetchText } from './netGuard.js';
-import { parseRawSubscriptionContent } from './parsers.js';
-import { probeNode, updateNodeWithProbe } from './probers.js';
-import { calculateNodeScore } from './ranking.js';
-import { realtimeHub } from './realtime.js';
-import { storage } from './storage.js';
-import { getCurrentTrialInfo, isRuWhitelistNode } from './trial.js';
+} from '../data/realSourcesCatalog.ts';
+import type { QuarantineItem, Source, SourceRun } from '../types/index.ts';
+import { safeFetchText } from './netGuard.ts';
+import { parseRawSubscriptionContentAsync } from './parsers.ts';
+import { probeNode, updateNodeWithProbe } from './probers.ts';
+import { calculateNodeScore } from './ranking.ts';
+import { realtimeHub } from './realtime.ts';
+import { storage } from './storage.ts';
+import { getCurrentTrialInfo, isRuWhitelistNode } from './trial.ts';
+import { workerPool } from './workerPool.ts';
 
 export interface DiscoveredRepo {
   name: string;
@@ -172,31 +173,74 @@ export class AgentOrchestrator {
   }
 
   /**
-   * Executes a real SSRF-safe fetch + parse + deduplication + quarantine run
-   * for a given URL or raw text payload.
+   * Executes a real SSRF-safe conditional fetch (ETag / Last-Modified -> 304) + non-blocking async parse
+   * + deduplication + adaptive backoff + quarantine run for a given URL.
    */
   public static async ingestFromUrl(source: { id: string; name: string; url: string }, maxBytes?: number): Promise<{
     run: SourceRun;
-    nodes: ReturnType<typeof parseRawSubscriptionContent>['nodes'];
+    nodes: Awaited<ReturnType<typeof parseRawSubscriptionContentAsync>>['nodes'];
     quarantineItems: QuarantineItem[];
   }> {
     const runId = `run_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const now = new Date().toISOString();
+    const prevMeta = storage.sourceFetchMeta.get(source.id) || {
+      consecutiveErrors: 0,
+      nextAllowedAt: 0,
+    };
 
     realtimeHub.pushAgentEntry({
       kind: 'action',
       agent: 'COLLECTOR',
       title: `Загрузка источника: ${source.name}`,
-      message: `Проверяю URL (защита от приватных IP) и скачиваю данные: ${source.url}`,
+      message: `Проверяю URL (ETag/SSRF-защита) и скачиваю данные: ${source.url}`,
     });
 
     try {
       const fetched = await safeFetchText(source.url, {
         maxBytes: maxBytes ?? storage.settings.maxFetchBytes,
         timeoutMs: 10000,
+        ifNoneMatch: prevMeta.etag,
+        ifModifiedSince: prevMeta.lastModified,
       });
 
-      const parseResult = parseRawSubscriptionContent(fetched.text, source.id);
+      if (fetched.notModified) {
+        workerPool.recordEtagHit();
+        storage.sourceFetchMeta.set(source.id, {
+          etag: fetched.etag || prevMeta.etag,
+          lastModified: fetched.lastModified || prevMeta.lastModified,
+          consecutiveErrors: 0,
+          nextAllowedAt: 0,
+          lastContentHash: prevMeta.lastContentHash,
+        });
+
+        const run: SourceRun = {
+          id: runId,
+          sourceId: source.id,
+          sourceName: source.name,
+          status: 'completed',
+          detectedFormat: 'http-304-cached',
+          bytesFetched: 0,
+          httpStatus: 304,
+          totalFound: 0,
+          importedCount: 0,
+          duplicateCount: 0,
+          quarantinedCount: 0,
+          timestamp: now,
+        };
+        storage.sourceRuns.unshift(run);
+        if (storage.sourceRuns.length > 300) storage.sourceRuns = storage.sourceRuns.slice(0, 300);
+
+        realtimeHub.pushAgentEntry({
+          kind: 'result',
+          agent: 'COLLECTOR',
+          title: `304 Not Modified: ${source.name}`,
+          message: 'Содержимое фида не изменилось по ETag/Last-Modified — парсинг пропущен (экономия CPU и трафика).',
+        });
+
+        return { run, nodes: [], quarantineItems: [] };
+      }
+
+      const parseResult = await parseRawSubscriptionContentAsync(fetched.text, source.id, 250);
       const qItems: QuarantineItem[] = parseResult.quarantined.slice(0, 50).map((q, idx) => ({
         id: `q_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 5)}`,
         sourceId: source.id,
@@ -218,10 +262,20 @@ export class AgentOrchestrator {
           storage.nodes.set(node.id, node);
         }
       }
+      if (parseResult.nodes.length > 0) {
+        storage.markPoolMutated();
+      }
       storage.quarantineItems.unshift(...qItems);
       if (storage.quarantineItems.length > 500) {
         storage.quarantineItems = storage.quarantineItems.slice(0, 500);
       }
+
+      storage.sourceFetchMeta.set(source.id, {
+        etag: fetched.etag || prevMeta.etag,
+        lastModified: fetched.lastModified || prevMeta.lastModified,
+        consecutiveErrors: 0,
+        nextAllowedAt: 0,
+      });
 
       const run: SourceRun = {
         id: runId,
@@ -238,6 +292,8 @@ export class AgentOrchestrator {
         timestamp: now,
       };
       storage.sourceRuns.unshift(run);
+      if (storage.sourceRuns.length > 300) storage.sourceRuns = storage.sourceRuns.slice(0, 300);
+
       storage.emitEvent({
         type: 'source',
         severity: 'info',
@@ -254,6 +310,14 @@ export class AgentOrchestrator {
 
       return { run, nodes: parseResult.nodes, quarantineItems: qItems };
     } catch (err: any) {
+      const nextErrors = prevMeta.consecutiveErrors + 1;
+      const backoffMins = Math.min(60, Math.pow(2, Math.min(nextErrors, 5)));
+      storage.sourceFetchMeta.set(source.id, {
+        ...prevMeta,
+        consecutiveErrors: nextErrors,
+        nextAllowedAt: Date.now() + backoffMins * 60_000,
+      });
+
       const run: SourceRun = {
         id: runId,
         sourceId: source.id,
@@ -267,15 +331,17 @@ export class AgentOrchestrator {
         timestamp: now,
       };
       storage.sourceRuns.unshift(run);
+      if (storage.sourceRuns.length > 300) storage.sourceRuns = storage.sourceRuns.slice(0, 300);
+
       storage.emitEvent({
         type: 'source',
         severity: 'error',
-        message: `Failed to collect "${source.name}": ${run.errorMessage}`,
+        message: `Failed to collect "${source.name}" (backoff ${backoffMins}m): ${run.errorMessage}`,
       });
       realtimeHub.pushAgentEntry({
         kind: 'error',
         agent: 'COLLECTOR',
-        title: `Ошибка загрузки: ${source.name}`,
+        title: `Ошибка загрузки (пауза ${backoffMins} мин): ${source.name}`,
         message: run.errorMessage || 'Fetch failed',
       });
       return { run, nodes: [], quarantineItems: [] };
@@ -343,28 +409,47 @@ export class AgentOrchestrator {
         }
 
         case 'COLLECTOR': {
-          const activeSources = Array.from(storage.sources.values()).filter((s) => s.status === 'active');
+          const activeSources = Array.from(storage.sources.values())
+            .filter((s) => s.status === 'active')
+            .slice(0, 12);
           if (activeSources.length === 0) {
             resultMessage = 'No active sources configured. Add and activate a source in Source Manager first.';
             break;
           }
           let totalImported = 0;
           let failures = 0;
-          for (const src of activeSources) {
-            const { run } = await this.ingestFromUrl(src);
-            src.lastCheckedAt = run.timestamp;
-            if (run.status === 'error') {
-              src.status = 'error';
-              src.lastError = run.errorMessage;
-              failures++;
-            } else {
-              src.totalNodes = run.importedCount;
-              src.quarantinedNodes = run.quarantinedCount;
-              src.duplicateNodes = run.duplicateCount;
-              totalImported += run.importedCount;
+          const results = await workerPool.mapConcurrent(
+            activeSources,
+            async (src) => {
+              const { run } = await this.ingestFromUrl(src);
+              src.lastCheckedAt = run.timestamp;
+              if (run.status === 'error') {
+                src.status = 'error';
+                src.lastError = run.errorMessage;
+              } else if (run.detectedFormat !== 'http-304-cached') {
+                src.totalNodes = run.importedCount;
+                src.quarantinedNodes = run.quarantinedCount;
+                src.duplicateNodes = run.duplicateCount;
+              }
+              return run;
+            },
+            {
+              priority: 'high',
+              labelPrefix: 'agent-collect',
+              getHostKey: (s) => {
+                try {
+                  return new URL(s.url).hostname;
+                } catch {
+                  return s.id;
+                }
+              },
             }
+          );
+          for (const r of results) {
+            if (!r.ok || r.value.status === 'error') failures++;
+            else totalImported += r.value.importedCount;
           }
-          resultMessage = `Collected ${totalImported} nodes across ${activeSources.length} active sources (${failures} failed).`;
+          resultMessage = `Collected ${totalImported} nodes across ${activeSources.length} active sources in ${workerPool.getLimit()}-thread pool (${failures} failed).`;
           break;
         }
 
@@ -376,21 +461,40 @@ export class AgentOrchestrator {
         }
 
         case 'PROBE': {
-          const candidateNodes = Array.from(storage.nodes.values()).slice(0, 10);
+          const candidateNodes = Array.from(storage.nodes.values())
+            .sort((a, b) => {
+              if (a.probeStatus === 'untested' && b.probeStatus !== 'untested') return -1;
+              if (a.probeStatus !== 'untested' && b.probeStatus === 'untested') return 1;
+              return (a.lastChecked || '').localeCompare(b.lastChecked || '');
+            })
+            .slice(0, 12);
           if (candidateNodes.length === 0) {
             resultMessage = 'No nodes in database to probe yet.';
             break;
           }
           let reachable = 0;
           let handshakeOk = 0;
-          for (const node of candidateNodes) {
-            const probeResult = await probeNode(node);
-            const updated = updateNodeWithProbe(node, probeResult);
-            storage.nodes.set(updated.id, updated);
-            if (updated.probeStatus === 'reachable') reachable++;
-            if (updated.probeStatus === 'handshake_ok') handshakeOk++;
+          const probed = await workerPool.mapConcurrent(
+            candidateNodes,
+            async (node) => {
+              const probeResult = await probeNode(node);
+              const updated = updateNodeWithProbe(node, probeResult);
+              storage.nodes.set(updated.id, updated);
+              return updated;
+            },
+            {
+              priority: 'high',
+              labelPrefix: 'agent-probe',
+              getHostKey: (n) => n.hostname,
+            }
+          );
+          for (const r of probed) {
+            if (!r.ok) continue;
+            if (r.value.probeStatus === 'reachable') reachable++;
+            if (r.value.probeStatus === 'handshake_ok' || r.value.probeStatus === 'tunnel_ok') handshakeOk++;
           }
-          resultMessage = `Probed ${candidateNodes.length} nodes: ${handshakeOk} TLS handshake OK, ${reachable} TCP reachable only.`;
+          storage.markPoolMutated();
+          resultMessage = `Probed ${candidateNodes.length} nodes via ${workerPool.getLimit()}-thread pool: ${handshakeOk} TLS handshake OK, ${reachable} TCP reachable only.`;
           break;
         }
 
@@ -405,7 +509,44 @@ export class AgentOrchestrator {
             const { overallScore } = calculateNodeScore(node, storage.settings.rankingWeights, source?.reputationScore ?? 50);
             node.overallScore = overallScore;
           }
-          resultMessage = `Recalculated scores for ${nodes.length} nodes (confidence reduced where probe data is missing).`;
+          storage.markPoolMutated();
+          const top30 = storage.getMaterializedTop30(true);
+          resultMessage = `Recalculated scores for ${nodes.length} nodes & rebuilt Top-${top30.length} index.`;
+          break;
+        }
+
+        case 'MONITORING': {
+          const topCandidates = storage.getMaterializedTop30(true).slice(0, 12);
+          if (topCandidates.length === 0) {
+            resultMessage = 'Top-30 pool is empty; collect sources before continuous monitoring.';
+            break;
+          }
+          const probed = await workerPool.mapConcurrent(
+            topCandidates,
+            async (node) => {
+              const pr = await probeNode(node);
+              const updated = updateNodeWithProbe(node, pr);
+              storage.nodes.set(updated.id, updated);
+              return updated;
+            },
+            {
+              priority: 'high',
+              labelPrefix: 'monitor-top',
+              getHostKey: (n) => n.hostname,
+            }
+          );
+          const alive = probed.filter((r) => r.ok && r.value.probeStatus !== 'offline').length;
+          storage.markPoolMutated();
+          resultMessage = `Re-probed ${topCandidates.length} Top-30 nodes (${alive} alive).`;
+          break;
+        }
+
+        case 'SELF_HEALING': {
+          const pruned = storage.pruneOfflineNodes(1200);
+          storage.markPoolMutated();
+          const top30 = storage.getMaterializedTop30(true);
+          const tlsReady = top30.filter((n) => n.probeStatus === 'handshake_ok' || n.probeStatus === 'tunnel_ok').length;
+          resultMessage = `Self-healing rotated Top-${top30.length} (${tlsReady} TLS OK) and pruned ${pruned} stale offline nodes.`;
           break;
         }
 
@@ -831,12 +972,12 @@ Respond concisely in clear Russian or matching the user's language, like an engi
         type: 'function' as const,
         name: 'get_trial_subscription',
         description:
-          'Получить актуальную 30-минутную пробную ссылку и код подписки. Можно указать формат (auto, base64, clash, sing-box), пул (all или ru для обхода белых списков РФ), протокол (all, vless, trojan, hysteria2, vmess, shadowsocks), клиент (v2rayng, hiddify, clash, sing-box, shadowrocket) и sendQr=true чтобы сразу отправить QR-картинку в чат.',
+          'Получить актуальную 30-минутную пробную ссылку и код подписки. Можно указать формат (auto, base64, raw, clash, sing-box), пул (smart_ru по умолчанию — приоритет РФ+TLS OK, ru, tls_only, all), протокол (all, vless, trojan, hysteria2, vmess, shadowsocks), клиент (v2rayng, hiddify, clash, sing-box, shadowrocket) и sendQr=true чтобы сразу отправить QR-картинку в чат.',
         parameters: {
           type: 'object',
           properties: {
-            format: { type: 'string', description: 'auto | base64 | clash | sing-box' },
-            pool: { type: 'string', description: 'all | ru' },
+            format: { type: 'string', description: 'auto | base64 | raw | clash | sing-box' },
+            pool: { type: 'string', description: 'smart_ru (по умолчанию) | ru | tls_only | all' },
             proto: { type: 'string', description: 'all | vless | trojan | hysteria2 | vmess | shadowsocks' },
             client: { type: 'string', description: 'auto | v2rayng | hiddify | clash | sing-box | shadowrocket' },
             sendQr: { type: 'boolean', description: 'Отправить ли дополнительно PNG QR-код в чат' },
@@ -938,10 +1079,12 @@ Respond concisely in clear Russian or matching the user's language, like an engi
       const args = rawArgs || {};
 
       if (name === 'get_trial_subscription') {
-        const format = ['auto', 'base64', 'clash', 'sing-box'].includes(String(args.format))
+        const format = ['auto', 'base64', 'raw', 'clash', 'sing-box'].includes(String(args.format))
           ? String(args.format)
           : 'auto';
-        const pool = String(args.pool) === 'ru' ? 'ru' : 'all';
+        const pool = ['smart_ru', 'ru', 'tls_only', 'all'].includes(String(args.pool))
+          ? String(args.pool)
+          : 'smart_ru';
         const proto = ['all', 'vless', 'trojan', 'hysteria2', 'vmess', 'shadowsocks'].includes(String(args.proto))
           ? String(args.proto)
           : 'all';
@@ -951,7 +1094,7 @@ Respond concisely in clear Russian or matching the user's language, like an engi
         const trial = await getCurrentTrialInfo(params.baseUrl);
         const qs = new URLSearchParams();
         if (format !== 'auto') qs.set('format', format);
-        if (pool !== 'all') qs.set('pool', pool);
+        if (pool !== 'smart_ru') qs.set('pool', pool);
         if (proto !== 'all') qs.set('proto', proto);
         if (client) qs.set('client', client);
         const filteredUrl = qs.toString() ? `${trial.url}?${qs.toString()}` : trial.url;
@@ -1002,27 +1145,40 @@ Respond concisely in clear Russian or matching the user's language, like an engi
           return { probed: 0, message: 'Подходящих узлов для проверки в пуле пока нет.' };
         }
 
-        const results: Array<Record<string, unknown>> = [];
-        for (let i = 0; i < candidates.length; i++) {
-          const node = candidates[i];
-          const pct = Math.min(88, 25 + Math.round(((i + 1) / candidates.length) * 60));
-          await params.onProgress?.(
-            `Проверяю узел ${i + 1}/${candidates.length}: ${node.hostname}:${node.port}…`,
-            pct
-          );
-          const pr = await probeNode(node);
-          const updated = updateNodeWithProbe(node, pr);
-          storage.nodes.set(updated.id, updated);
-          probedCount++;
-          results.push({
-            protocol: updated.protocol,
-            hostname: updated.hostname,
-            port: updated.port,
-            countryCode: updated.countryCode,
-            probeStatus: updated.probeStatus,
-            latencyMs: updated.latencyMs,
-          });
-        }
+        await params.onProgress?.(
+          `Запускаю параллельную проверку ${candidates.length} узлов (${workerPool.getLimit()} потоков)…`,
+          42
+        );
+
+        let completed = 0;
+        const settled = await workerPool.mapConcurrent(
+          candidates,
+          async (node) => {
+            const pr = await probeNode(node);
+            const updated = updateNodeWithProbe(node, pr);
+            storage.nodes.set(updated.id, updated);
+            probedCount++;
+            completed++;
+            const pct = Math.min(88, 42 + Math.round((completed / candidates.length) * 44));
+            await params.onProgress?.(`Проверено ${completed}/${candidates.length}: ${updated.hostname}`, pct);
+            return {
+              protocol: updated.protocol,
+              hostname: updated.hostname,
+              port: updated.port,
+              countryCode: updated.countryCode,
+              probeStatus: updated.probeStatus,
+              latencyMs: updated.latencyMs,
+            };
+          },
+          {
+            priority: 'high',
+            labelPrefix: 'tg-probe',
+            getHostKey: (n) => n.hostname,
+          }
+        );
+
+        const results = settled.filter((r): r is { ok: true; value: any } => r.ok).map((r) => r.value);
+        storage.markPoolMutated();
 
         realtimeHub.pushAgentEntry({
           kind: 'result',
@@ -1041,24 +1197,44 @@ Respond concisely in clear Russian or matching the user's language, like an engi
         const offset = Math.floor(Math.random() * Math.max(1, list.length - count));
         const targets = list.slice(offset, offset + count);
 
+        await params.onProgress?.(`Параллельный сбор ${targets.length} списков GitHub…`, 45);
+
         let imported = 0;
         let duplicates = 0;
         let quarantined = 0;
         let errors = 0;
 
-        for (let i = 0; i < targets.length; i++) {
-          const entry = targets[i];
-          const pct = Math.min(88, 25 + Math.round(((i + 1) / targets.length) * 60));
-          await params.onProgress?.(`Собираю список ${i + 1}/${targets.length}: ${entry.name}…`, pct);
-          const res = await AgentOrchestrator.ingestFromUrl(
-            { id: entry.id, name: entry.name, url: entry.url },
-            512 * 1024
-          );
-          collectedCount++;
-          if (res.run.status === 'error') errors++;
-          imported += res.run.importedCount;
-          duplicates += res.run.duplicateCount;
-          quarantined += res.run.quarantinedCount;
+        const settled = await workerPool.mapConcurrent(
+          targets,
+          async (entry) => {
+            const res = await AgentOrchestrator.ingestFromUrl(
+              { id: entry.id, name: entry.name, url: entry.url },
+              512 * 1024
+            );
+            collectedCount++;
+            return res;
+          },
+          {
+            priority: 'high',
+            labelPrefix: 'tg-collect',
+            getHostKey: (e) => {
+              try {
+                return new URL(e.url).hostname;
+              } catch {
+                return e.id;
+              }
+            },
+          }
+        );
+
+        for (const s of settled) {
+          if (!s.ok || s.value.run.status === 'error') {
+            errors++;
+          } else {
+            imported += s.value.run.importedCount;
+            duplicates += s.value.run.duplicateCount;
+            quarantined += s.value.run.quarantinedCount;
+          }
         }
 
         return {
@@ -1341,12 +1517,12 @@ Respond concisely in clear Russian or matching the user's language, like an engi
           type: 'function' as const,
           name: 'get_trial_subscription',
           description:
-            'Сформировать актуальную 30-минутную пробную подписку и код доступа под устройство, протокол и пул (включая РФ/белые списки).',
+            'Сформировать актуальную 30-минутную пробную подписку и код доступа под устройство, протокол и пул (по умолчанию smart_ru — приоритет РФ и TLS OK).',
           parameters: {
             type: 'object',
             properties: {
-              format: { type: 'string', description: 'auto | base64 | clash | sing-box' },
-              pool: { type: 'string', description: 'all | ru (для обхода белых списков РФ)' },
+              format: { type: 'string', description: 'auto | base64 | raw | clash | sing-box' },
+              pool: { type: 'string', description: 'smart_ru (по умолчанию) | ru | tls_only | all' },
               proto: { type: 'string', description: 'all | vless | trojan | hysteria2 | vmess | shadowsocks' },
               client: { type: 'string', description: 'auto | v2rayng | hiddify | clash | sing-box | shadowrocket' },
             },
@@ -1458,10 +1634,12 @@ Respond concisely in clear Russian or matching the user's language, like an engi
 
         try {
           if (name === 'get_trial_subscription') {
-            const format = ['auto', 'base64', 'clash', 'sing-box'].includes(String(args.format))
+            const format = ['auto', 'base64', 'raw', 'clash', 'sing-box'].includes(String(args.format))
               ? String(args.format)
               : 'auto';
-            const pool = String(args.pool) === 'ru' ? 'ru' : 'all';
+            const pool = ['smart_ru', 'ru', 'tls_only', 'all'].includes(String(args.pool))
+              ? String(args.pool)
+              : 'smart_ru';
             const proto = ['all', 'vless', 'trojan', 'hysteria2', 'vmess', 'shadowsocks'].includes(String(args.proto))
               ? String(args.proto)
               : 'all';
@@ -1471,7 +1649,7 @@ Respond concisely in clear Russian or matching the user's language, like an engi
             const trial = await getCurrentTrialInfo(params.baseUrl);
             const qs = new URLSearchParams();
             if (format !== 'auto') qs.set('format', format);
-            if (pool !== 'all') qs.set('pool', pool);
+            if (pool !== 'smart_ru') qs.set('pool', pool);
             if (proto !== 'all') qs.set('proto', proto);
             if (client !== 'auto') qs.set('client', client);
             const filteredUrl = qs.toString() ? `${trial.url}?${qs.toString()}` : trial.url;
@@ -1518,27 +1696,44 @@ Respond concisely in clear Russian or matching the user's language, like an engi
               return { probed: 0, message: 'В пуле пока нет подходящих узлов для проверки.' };
             }
 
-            const results: Array<Record<string, unknown>> = [];
-            for (let i = 0; i < candidates.length; i++) {
-              const node = candidates[i];
-              const pct = Math.min(86, 28 + Math.round(((i + 1) / candidates.length) * 55));
-              params.onEvent({
-                type: 'progress',
-                stage: `Проверяю узел ${i + 1}/${candidates.length}: ${node.hostname}:${node.port}…`,
-                percent: pct,
-              });
-              const pr = await probeNode(node);
-              const updated = updateNodeWithProbe(node, pr);
-              storage.nodes.set(updated.id, updated);
-              results.push({
-                protocol: updated.protocol,
-                hostname: updated.hostname,
-                port: updated.port,
-                countryCode: updated.countryCode,
-                probeStatus: updated.probeStatus,
-                latencyMs: updated.latencyMs,
-              });
-            }
+            params.onEvent({
+              type: 'progress',
+              stage: `Параллельно проверяю ${candidates.length} узлов (${workerPool.getLimit()} потоков)…`,
+              percent: 42,
+            });
+
+            let completed = 0;
+            const settled = await workerPool.mapConcurrent(
+              candidates,
+              async (node) => {
+                const pr = await probeNode(node);
+                const updated = updateNodeWithProbe(node, pr);
+                storage.nodes.set(updated.id, updated);
+                completed++;
+                const pct = Math.min(86, 42 + Math.round((completed / candidates.length) * 44));
+                params.onEvent({
+                  type: 'progress',
+                  stage: `Проверено ${completed}/${candidates.length}: ${updated.hostname}`,
+                  percent: pct,
+                });
+                return {
+                  protocol: updated.protocol,
+                  hostname: updated.hostname,
+                  port: updated.port,
+                  countryCode: updated.countryCode,
+                  probeStatus: updated.probeStatus,
+                  latencyMs: updated.latencyMs,
+                };
+              },
+              {
+                priority: 'high',
+                labelPrefix: 'web-probe',
+                getHostKey: (n) => n.hostname,
+              }
+            );
+
+            const results = settled.filter((r): r is { ok: true; value: any } => r.ok).map((r) => r.value);
+            storage.markPoolMutated();
 
             if (params.serializeServers) {
               params.onEvent({ type: 'ui_sync', servers: params.serializeServers(60) });
@@ -1562,27 +1757,45 @@ Respond concisely in clear Russian or matching the user's language, like an engi
             const offset = Math.floor(Math.random() * Math.max(1, list.length - count));
             const targets = list.slice(offset, offset + count);
 
+            params.onEvent({
+              type: 'progress',
+              stage: `Параллельно собираю ${targets.length} списков GitHub…`,
+              percent: 45,
+            });
+
             let imported = 0;
             let duplicates = 0;
             let quarantined = 0;
             let errors = 0;
 
-            for (let i = 0; i < targets.length; i++) {
-              const entry = targets[i];
-              const pct = Math.min(86, 28 + Math.round(((i + 1) / targets.length) * 55));
-              params.onEvent({
-                type: 'progress',
-                stage: `Собираю источник ${i + 1}/${targets.length}: ${entry.name}…`,
-                percent: pct,
-              });
-              const res = await AgentOrchestrator.ingestFromUrl(
-                { id: entry.id, name: entry.name, url: entry.url },
-                512 * 1024
-              );
-              if (res.run.status === 'error') errors++;
-              imported += res.run.importedCount;
-              duplicates += res.run.duplicateCount;
-              quarantined += res.run.quarantinedCount;
+            const settled = await workerPool.mapConcurrent(
+              targets,
+              async (entry) =>
+                AgentOrchestrator.ingestFromUrl(
+                  { id: entry.id, name: entry.name, url: entry.url },
+                  512 * 1024
+                ),
+              {
+                priority: 'high',
+                labelPrefix: 'web-collect',
+                getHostKey: (e) => {
+                  try {
+                    return new URL(e.url).hostname;
+                  } catch {
+                    return e.id;
+                  }
+                },
+              }
+            );
+
+            for (const s of settled) {
+              if (!s.ok || s.value.run.status === 'error') {
+                errors++;
+              } else {
+                imported += s.value.run.importedCount;
+                duplicates += s.value.run.duplicateCount;
+                quarantined += s.value.run.quarantinedCount;
+              }
             }
 
             if (params.serializeServers) {

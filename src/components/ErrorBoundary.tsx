@@ -28,12 +28,12 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
             <p className="font-notes text-sm text-[#252525] mb-4">
               An unexpected error occurred while accessing application state or Firestore.
             </p>
-            <pre className="font-mono text-xs bg-[#F4EBD8] border border-[#C34438]/40 p-3 rounded overflow-x-auto max-h-60 whitespace-pre-wrap break-all">
+            <pre className="font-mono text-xs border border-dashed border-[#C34438]/55 p-3 rounded overflow-x-auto max-h-60 whitespace-pre-wrap break-all">
               {this.state.errorMessage}
             </pre>
             <button
               onClick={() => window.location.reload()}
-              className="mt-4 px-4 py-2 text-sm font-mono bg-[#174A83] text-[#F4EBD8] rounded hover:bg-[#174A83]/90 transition-colors cursor-pointer"
+              className="ink-btn-primary mt-4 px-4 py-2 text-sm cursor-pointer"
             >
               Reload Console
             </button>

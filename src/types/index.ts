@@ -19,6 +19,12 @@ export type ProbeStatus =
 
 export type GeoConfidence = 'verified' | 'inferred_label' | 'unknown';
 
+export interface LatencyPoint {
+  ts: string;
+  latencyMs: number;
+  status: ProbeStatus;
+}
+
 export interface VpnNode {
   id: string;
   sourceId: string;
@@ -37,6 +43,7 @@ export interface VpnNode {
   validationStatus: ValidationStatus;
   probeStatus: ProbeStatus;
   latencyMs: number;
+  latencyHistory?: LatencyPoint[];
   stabilityScore: number; // 0 - 100
   overallScore: number;   // 0 - 100
   speedMetrics?: {
@@ -141,6 +148,7 @@ export type ClientFormat =
   | 'clash'
   | 'sing-box'
   | 'v2ray'
+  | 'raw'
   | 'shadowrocket'
   | 'hiddify';
 
@@ -266,9 +274,116 @@ export interface PublicServerItem {
   geoConfidence?: GeoConfidence;
   probeStatus: ProbeStatus;
   latencyMs: number;
+  latencyHistory?: LatencyPoint[];
   lastChecked: string;
   isRuPool?: boolean;
   sourcesCount?: number;
+  speedMetrics?: VpnNode['speedMetrics'];
+}
+
+export type BandwidthLoadProfile = 'burst' | 'sustained' | 'stress';
+
+export interface BandwidthProbeSample {
+  step: number;
+  elapsedSec: number;
+  label: string;
+  phase: 'warmup' | 'ramp' | 'peak' | 'sustain' | 'cooldown';
+  downloadMbps: number;
+  uploadMbps: number;
+  rttMs: number;
+  jitterMs: number;
+  lossPct: number;
+}
+
+export interface BandwidthProbeResult {
+  nodeId: string;
+  hostname: string;
+  port: number;
+  protocol: ProtocolType;
+  label?: string;
+  countryCode: string;
+  profile: BandwidthLoadProfile;
+  streams: number;
+  simulated: true;
+  methodology: string;
+  probeStatus: ProbeStatus;
+  baseLatencyMs: number;
+  peakDownloadMbps: number;
+  avgDownloadMbps: number;
+  peakUploadMbps: number;
+  avgUploadMbps: number;
+  peakStepIndex: number;
+  underLoadLatencyMs: number;
+  jitterMs: number;
+  packetLossPct: number;
+  checkedAt: string;
+  samples: BandwidthProbeSample[];
+}
+
+export interface WorkerPoolStatus {
+  concurrencyLimit: number;
+  activeWorkers: number;
+  highPriorityQueue: number;
+  backgroundQueue: number;
+  completedTasks: number;
+  failedTasks: number;
+  etagCacheHits: number;
+  averageTaskMs: number;
+  paused: boolean;
+  throughputPerMin?: number;
+  memoryRssMb?: number;
+  adaptiveGovernorMode?: 'balanced' | 'turbo' | 'power_save';
+  activeHostLocks?: number;
+}
+
+export interface MiniBrowserProbeRequest {
+  url: string;
+  userAgentPreset?:
+    | 'nexus'
+    | 'clash'
+    | 'shadowrocket'
+    | 'singbox'
+    | 'v2rayn'
+    | 'chrome_android'
+    | 'safari_ios'
+    | 'telegram_bot'
+    | 'curl';
+  customUserAgent?: string;
+  customHeaders?: Record<string, string>;
+}
+
+export interface MiniBrowserProbeResult {
+  url: string;
+  finalUrl: string;
+  httpStatus: number;
+  statusText: string;
+  ok: boolean;
+  contentType: string;
+  contentLength: number;
+  etag?: string;
+  lastModified?: string;
+  cacheControl?: string;
+  cacheHit?: boolean;
+  waterfallMs: {
+    dns: number;
+    tcp: number;
+    tls: number;
+    ttfb: number;
+    download: number;
+    total: number;
+  };
+  headers: Record<string, string>;
+  bodyPreview: string;
+  bodySnippetType: 'html' | 'json' | 'yaml' | 'subscription_uris' | 'base64' | 'plain';
+  parsedNodesFound?: number;
+  security: {
+    isHttps: boolean;
+    ipAddress: string;
+    protocolVersion: string;
+    tlsCipher?: string;
+  };
+  curlCommand: string;
+  timestamp: string;
 }
 
 export interface SchedulerStatus {
@@ -283,6 +398,22 @@ export interface SchedulerStatus {
   totalCatalogSources: number;
   lastSummary: string | null;
   lastError: string | null;
+  workerPool?: WorkerPoolStatus;
+  topPoolSize?: number;
+}
+
+export interface TrialPreviewResponse {
+  url: string;
+  resolvedFormat: string;
+  contentType: string;
+  nodeCount: number;
+  tlsOkCount: number;
+  ruPoolCount: number;
+  etag: string;
+  cacheHit: boolean;
+  rotationState: 'active' | 'grace-window';
+  headersPreview: Record<string, string>;
+  sampleLines: string[];
 }
 
 export interface AiNodeRecommendation {
@@ -361,6 +492,8 @@ export interface TelegramPollingStatus {
   updatesProcessed: number;
   errorsCount: number;
   lastError: string | null;
+  lastErrorCode?: number | null;
+  tokenHint?: string | null;
 }
 
 export interface TelegramStatus {

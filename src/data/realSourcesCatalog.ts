@@ -1,4 +1,4 @@
-import type { Source } from '../types/index.js';
+import type { Source } from '../types/index.ts';
 
 export type SourceCategory = 'global' | 'russia_whitelist';
 

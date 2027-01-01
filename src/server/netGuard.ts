@@ -103,8 +103,23 @@ export async function resolveAndValidateHost(hostname: string): Promise<string> 
  */
 export async function safeFetchText(
   targetUrl: string,
-  options: { maxBytes?: number; timeoutMs?: number; maxRedirects?: number; headers?: Record<string, string> } = {}
-): Promise<{ text: string; httpStatus: number; bytesFetched: number; finalUrl: string }> {
+  options: {
+    maxBytes?: number;
+    timeoutMs?: number;
+    maxRedirects?: number;
+    headers?: Record<string, string>;
+    ifNoneMatch?: string;
+    ifModifiedSince?: string;
+  } = {}
+): Promise<{
+  text: string;
+  httpStatus: number;
+  bytesFetched: number;
+  finalUrl: string;
+  notModified: boolean;
+  etag?: string;
+  lastModified?: string;
+}> {
   const maxBytes = options.maxBytes ?? 2 * 1024 * 1024;
   const timeoutMs = options.timeoutMs ?? 8000;
   const maxRedirects = options.maxRedirects ?? 3;
@@ -128,16 +143,32 @@ export async function safeFetchText(
     const timer = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
+      const reqHeaders: Record<string, string> = {
+        'User-Agent': 'NEXUS-VPN-Intelligence/2.0',
+        Accept: 'text/plain, application/json, application/yaml, text/yaml, */*',
+        ...(options.headers || {}),
+      };
+      if (options.ifNoneMatch) reqHeaders['If-None-Match'] = options.ifNoneMatch;
+      if (options.ifModifiedSince) reqHeaders['If-Modified-Since'] = options.ifModifiedSince;
+
       const response = await fetch(parsed.toString(), {
         method: 'GET',
         redirect: 'manual',
         signal: controller.signal,
-        headers: {
-          'User-Agent': 'NEXUS-VPN-Intelligence/2.0',
-          Accept: 'text/plain, application/json, application/yaml, text/yaml, */*',
-          ...(options.headers || {}),
-        },
+        headers: reqHeaders,
       });
+
+      if (response.status === 304) {
+        return {
+          text: '',
+          httpStatus: 304,
+          bytesFetched: 0,
+          finalUrl: parsed.toString(),
+          notModified: true,
+          etag: response.headers.get('etag') || options.ifNoneMatch,
+          lastModified: response.headers.get('last-modified') || options.ifModifiedSince,
+        };
+      }
 
       if (response.status >= 300 && response.status < 400) {
         const location = response.headers.get('location');
@@ -157,8 +188,19 @@ export async function safeFetchText(
         throw new Error(`Payload exceeds maximum permitted size (${maxBytes} bytes).`);
       }
 
+      const etag = response.headers.get('etag') || undefined;
+      const lastModified = response.headers.get('last-modified') || undefined;
+
       if (!response.body) {
-        return { text: '', httpStatus: response.status, bytesFetched: 0, finalUrl: parsed.toString() };
+        return {
+          text: '',
+          httpStatus: response.status,
+          bytesFetched: 0,
+          finalUrl: parsed.toString(),
+          notModified: false,
+          etag,
+          lastModified,
+        };
       }
 
       const reader = response.body.getReader();
@@ -183,6 +225,9 @@ export async function safeFetchText(
         httpStatus: response.status,
         bytesFetched: totalBytes,
         finalUrl: parsed.toString(),
+        notModified: false,
+        etag,
+        lastModified,
       };
     } finally {
       clearTimeout(timer);

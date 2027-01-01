@@ -147,11 +147,11 @@ export const CommandPalette: React.FC<Props> = ({
       aria-label="Быстрый поиск и команды"
     >
       <div
-        className="notebook-card w-full max-w-xl overflow-hidden toast-enter"
+        className="notebook-card w-full max-w-xl overflow-hidden toast-enter bg-[#F4EBD8]/92 backdrop-blur-[2px]"
         onClick={(e) => e.stopPropagation()}
         onKeyDown={handleKeyDown}
       >
-        <div className="flex items-center gap-2.5 px-4 py-3 border-b border-[#174A83]/25 bg-[#F4EBD8]">
+        <div className="flex items-center gap-2.5 px-4 py-3 border-b border-dashed border-[#174A83]/35">
           <Search className="w-4 h-4 text-[#174A83] shrink-0" />
           <input
             ref={inputRef}
@@ -179,16 +179,16 @@ export const CommandPalette: React.FC<Props> = ({
             items.map((item, idx) => {
               const active = idx === selectedIdx;
               const rowClass = `w-full px-4 py-2.5 text-left flex items-center justify-between gap-3 transition-colors cursor-pointer ${
-                active ? 'bg-[#174A83] text-[#F4EBD8]' : 'hover:bg-[#174A83]/10 text-[#252525]'
+                active ? 'bg-[#E89A36]/18 text-[#174A83] wavy-ink-underline' : 'hover:bg-[#174A83]/5 text-[#252525]'
               }`;
 
               const inner = (
                 <>
                   <div className="min-w-0">
-                    <div className={`font-mono text-xs font-semibold truncate ${active ? 'text-[#F4EBD8]' : 'text-[#174A83]'}`}>
+                    <div className={`font-notes text-base font-semibold truncate ${active ? 'text-[#174A83]' : 'text-[#174A83]/90'}`}>
                       {item.label}
                     </div>
-                    <div className={`font-mono text-[10px] truncate ${active ? 'text-[#F4EBD8]/75' : 'text-[#252525]/60'}`}>
+                    <div className="font-mono text-[10px] truncate text-[#252525]/65">
                       {item.group} · {item.meta}
                     </div>
                   </div>
@@ -239,7 +239,7 @@ export const CommandPalette: React.FC<Props> = ({
           )}
         </div>
 
-        <div className="px-4 py-2 border-t border-[#174A83]/20 bg-[#EFE4CC]/70 flex items-center justify-between font-mono text-[10px] text-[#252525]/65">
+        <div className="px-4 py-2 border-t border-dashed border-[#174A83]/30 flex items-center justify-between font-notes text-xs text-[#252525]/70">
           <span className="flex items-center gap-1.5">
             <Terminal className="w-3 h-3" />
             ↑↓ выбор · Enter запуск · Esc закрыть

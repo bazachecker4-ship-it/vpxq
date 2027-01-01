@@ -3,12 +3,12 @@ import {
   ALL_REAL_SOURCES,
   GLOBAL_GITHUB_SOURCES,
   RUSSIA_WHITELIST_SOURCES,
-} from '../data/realSourcesCatalog.js';
-import { probeNode, updateNodeWithProbe } from './probers.js';
-import { realtimeHub } from './realtime.js';
-import { storage } from './storage.js';
-import { generateQrPngBuffer, getCurrentTrialInfo } from './trial.js';
-import type { VpnNode } from '../types/index.js';
+} from '../data/realSourcesCatalog.ts';
+import { probeNode, updateNodeWithProbe } from './probers.ts';
+import { realtimeHub } from './realtime.ts';
+import { storage } from './storage.ts';
+import { generateQrPngBuffer, getCurrentTrialInfo } from './trial.ts';
+import type { VpnNode } from '../types/index.ts';
 
 export interface TelegramUser {
   id: number;
@@ -31,6 +31,8 @@ export interface TelegramPollingStatus {
   updatesProcessed: number;
   errorsCount: number;
   lastError: string | null;
+  lastErrorCode?: number | null;
+  tokenHint?: string | null;
 }
 
 type AskGeminiFn = (prompt: string, context?: Record<string, unknown>) => Promise<string>;
@@ -67,7 +69,29 @@ type RecommendNodesFn = () => Promise<{
 const EPHEMERAL_SESSION_SECRET = crypto.randomBytes(32).toString('hex');
 
 function getBotToken(): string {
-  return process.env.TELEGRAM_BOT_TOKEN?.trim() || '';
+  let raw = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  // Strip accidental surrounding quotes
+  if ((raw.startsWith('"') && raw.endsWith('"')) || (raw.startsWith("'") && raw.endsWith("'"))) {
+    raw = raw.slice(1, -1).trim();
+  }
+  // Strip accidental leading "bot" prefix (from URLs like /bot123:ABC/getMe)
+  if (/^bot\d+:/i.test(raw)) {
+    raw = raw.slice(3).trim();
+  }
+  return raw;
+}
+
+function getTokenFormatHint(): string | null {
+  const raw = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  if (!raw) return 'Переменная TELEGRAM_BOT_TOKEN не задана в Settings > Secrets.';
+  const cleaned = getBotToken();
+  if (/\s/.test(cleaned)) {
+    return 'В TELEGRAM_BOT_TOKEN обнаружены лишние пробелы или перенос строки.';
+  }
+  if (!/^\d{6,14}:[A-Za-z0-9_-]{30,50}$/.test(cleaned)) {
+    return 'Неверный формат TELEGRAM_BOT_TOKEN. Ожидается вид 123456789:AA... (без префикса "bot" и кавычек).';
+  }
+  return null;
 }
 
 export function getBotUsername(): string {
@@ -402,7 +426,7 @@ function mainMenuKeyboard(siteUrl?: string) {
 
   return {
     inline_keyboard: [
-      [{ text: '🔑 Пробная подписка (30 мин)', callback_data: 'tr:auto:all:all' }],
+      [{ text: '🔑 Пробная подписка (30 мин · РФ+TLS)', callback_data: 'tr:auto:smart_ru:all' }],
       [
         { text: '🌐 Серверы и пинги', callback_data: 'nodes:menu' },
         { text: '📚 Источники (66)', callback_data: 'sources:menu' },
@@ -420,7 +444,7 @@ function mainMenuKeyboard(siteUrl?: string) {
   };
 }
 
-function trialKeyboard(currentFormat: string, pool: string = 'all', proto: string = 'all', siteUrl?: string) {
+function trialKeyboard(currentFormat: string, pool: string = 'smart_ru', proto: string = 'all', siteUrl?: string) {
   const fmtBtn = (fmt: string, label: string) => ({
     text: currentFormat === fmt ? `✓ ${label}` : label,
     callback_data: `tr:${fmt}:${pool}:${proto}`,
@@ -440,8 +464,8 @@ function trialKeyboard(currentFormat: string, pool: string = 'all', proto: strin
 
   return {
     inline_keyboard: [
-      [fmtBtn('auto', 'Auto'), fmtBtn('base64', 'Base64'), fmtBtn('clash', 'Clash'), fmtBtn('sing-box', 'sing-box')],
-      [poolBtn('all', 'Все узлы'), poolBtn('ru', '🛡 РФ / Белые списки')],
+      [fmtBtn('auto', 'Auto'), fmtBtn('base64', 'Base64'), fmtBtn('raw', 'Raw'), fmtBtn('clash', 'Clash'), fmtBtn('sing-box', 'sing-box')],
+      [poolBtn('smart_ru', '⭐ РФ+TLS'), poolBtn('ru', '🛡 Только РФ'), poolBtn('tls_only', '🔒 TLS OK'), poolBtn('all', 'Все')],
       [protoBtn('all', 'Любой'), protoBtn('vless', 'VLESS'), protoBtn('trojan', 'Trojan'), protoBtn('hysteria2', 'Hy2')],
       [
         { text: '📷 Отправить QR-код', callback_data: `trqr:${currentFormat}:${pool}:${proto}` },
@@ -582,7 +606,10 @@ class TelegramPollingBot {
   private updatesProcessed = 0;
   private errorsCount = 0;
   private lastError: string | null = null;
+  private lastErrorCode: number | null = null;
+  private tokenHint: string | null = null;
   private knownUsername: string | null = null;
+  private menuButtonUrl: string | null = null;
 
   private baseUrlProvider: () => string = () => 'http://localhost:3000';
   private askGemini: AskGeminiFn = async () => {
@@ -624,6 +651,8 @@ class TelegramPollingBot {
       updatesProcessed: this.updatesProcessed,
       errorsCount: this.errorsCount,
       lastError: this.lastError,
+      lastErrorCode: this.lastErrorCode,
+      tokenHint: this.tokenHint,
     };
   }
 
@@ -639,11 +668,19 @@ class TelegramPollingBot {
     this.starting = true;
     this.stopRequested = false;
     this.lastError = null;
+    this.lastErrorCode = null;
+    this.tokenHint = null;
 
     try {
       // 1. Validate token via getMe
       const me = await callTelegramApi<{ username?: string; first_name?: string }>('getMe');
       if (!me.ok) {
+        this.lastErrorCode = me.error_code ?? null;
+        if (me.error_code === 401 || /unauthorized/i.test(me.description || '')) {
+          this.tokenHint =
+            getTokenFormatHint() ||
+            'Telegram отклонил токен (401 Unauthorized). Токен отозван или не соответствует боту — перевыпустите его в @BotFather (/token или /revoke), обновите TELEGRAM_BOT_TOKEN в Settings > Secrets и перезапустите Polling.';
+        }
         throw new Error(me.description || 'getMe returned error');
       }
       this.knownUsername = me.result?.username || getBotUsername() || null;
@@ -653,16 +690,7 @@ class TelegramPollingBot {
 
       // 3. Register full command menu and persistent Mini App menu button in Telegram UI
       await callTelegramApi('setMyCommands', { commands: BOT_COMMANDS }).catch(() => {});
-      const siteUrl = this.baseUrlProvider();
-      if (siteUrl.startsWith('https://')) {
-        await callTelegramApi('setChatMenuButton', {
-          menu_button: {
-            type: 'web_app',
-            text: 'NEXUS App',
-            web_app: { url: siteUrl },
-          },
-        }).catch(() => {});
-      }
+      await this.syncMenuButton();
 
       this.active = true;
       this.starting = false;
@@ -682,11 +710,17 @@ class TelegramPollingBot {
       this.active = false;
       this.errorsCount += 1;
       this.lastError = err?.message || 'Ошибка запуска polling.';
+      if (!this.tokenHint && /unauthorized/i.test(this.lastError || '')) {
+        this.lastErrorCode = 401;
+        this.tokenHint =
+          getTokenFormatHint() ||
+          'Telegram отклонил токен (401 Unauthorized). Перевыпустите TELEGRAM_BOT_TOKEN у @BotFather, обновите в Settings > Secrets и перезапустите Polling.';
+      }
       realtimeHub.pushAgentEntry({
         kind: 'error',
         agent: 'TELEGRAM_POLLING',
         title: 'Не удалось запустить Telegram polling',
-        message: this.lastError || 'Unknown error',
+        message: this.tokenHint || this.lastError || 'Unknown error',
       });
       return this.getStatus();
     }
@@ -743,7 +777,22 @@ class TelegramPollingBot {
 
         if (!data.ok) {
           this.errorsCount += 1;
+          this.lastErrorCode = data.error_code ?? null;
           this.lastError = data.description || `Telegram API error ${data.error_code || res.status}`;
+          if (data.error_code === 401 || /unauthorized/i.test(this.lastError)) {
+            this.tokenHint =
+              getTokenFormatHint() ||
+              'Telegram отклонил токен (401 Unauthorized). Проверьте TELEGRAM_BOT_TOKEN в Settings > Secrets.';
+            this.stopRequested = true;
+            this.active = false;
+            realtimeHub.pushAgentEntry({
+              kind: 'error',
+              agent: 'TELEGRAM_POLLING',
+              title: 'Polling остановлен: 401 Unauthorized',
+              message: this.tokenHint,
+            });
+            break;
+          }
           if (data.error_code === 409) {
             // Another instance is polling the same bot token; slow down gently
             await this.sleep(8000);
@@ -756,6 +805,8 @@ class TelegramPollingBot {
 
         backoffMs = 1500;
         this.lastError = null;
+        this.lastErrorCode = null;
+        this.tokenHint = null;
         const updates = Array.isArray(data.result) ? data.result : [];
         for (const upd of updates) {
           if (typeof upd.update_id === 'number' && upd.update_id >= this.offset) {
@@ -862,20 +913,20 @@ class TelegramPollingBot {
     }
 
     if (data.startsWith('trqr:')) {
-      const [, fmt = 'auto', pool = 'all', proto = 'all'] = data.split(':');
+      const [, fmt = 'auto', pool = 'smart_ru', proto = 'all'] = data.split(':');
       await this.sendTrialQrPhoto(chatId, fmt, pool, proto);
       return;
     }
 
     if (data.startsWith('tr:')) {
-      const [, fmt = 'auto', pool = 'all', proto = 'all'] = data.split(':');
+      const [, fmt = 'auto', pool = 'smart_ru', proto = 'all'] = data.split(':');
       await this.showTrial(chatId, msgId, fmt, pool, proto);
       return;
     }
 
     if (data.startsWith('trial:')) {
       const fmt = data.slice(6) || 'auto';
-      await this.showTrial(chatId, msgId, fmt, 'all', 'all');
+      await this.showTrial(chatId, msgId, fmt, 'smart_ru', 'all');
       return;
     }
 
@@ -1150,7 +1201,7 @@ class TelegramPollingBot {
     }
 
     if (cmd === '/trial') {
-      await this.showTrial(chatId, undefined, args || 'auto', 'all', 'all');
+      await this.showTrial(chatId, undefined, args || 'auto', 'smart_ru', 'all');
       return;
     }
 
@@ -1304,12 +1355,12 @@ class TelegramPollingBot {
       } else if ((result.probedCount || 0) > 0 || (result.recommendedCount || 0) > 0) {
         rows.push([
           { text: '⚡ Проверить ещё 5', callback_data: 'nodes:probe' },
-          { text: '🔑 Получить подписку', callback_data: 'tr:auto:all:all' },
+          { text: '🔑 Получить подписку', callback_data: 'tr:auto:smart_ru:all' },
         ]);
       } else if ((result.collectedCount || 0) > 0) {
         rows.push([
           { text: '⚡ Проверить новые узлы', callback_data: 'nodes:probe' },
-          { text: '🔑 Пробная подписка', callback_data: 'tr:auto:all:all' },
+          { text: '🔑 Пробная подписка', callback_data: 'tr:auto:smart_ru:all' },
         ]);
       }
 
@@ -1349,10 +1400,26 @@ class TelegramPollingBot {
     }
   }
 
+  public async syncMenuButton(): Promise<void> {
+    if (!isTelegramConfigured()) return;
+    const siteUrl = this.baseUrlProvider();
+    if (!siteUrl.startsWith('https://') || this.menuButtonUrl === siteUrl) return;
+    const res = await callTelegramApi('setChatMenuButton', {
+      menu_button: {
+        type: 'web_app',
+        text: 'NEXUS App',
+        web_app: { url: siteUrl },
+      },
+    }).catch(() => ({ ok: false }));
+    if (res.ok) {
+      this.menuButtonUrl = siteUrl;
+    }
+  }
+
   private buildFilteredTrialUrl(baseTrialUrl: string, format: string, pool: string, proto: string): string {
     const params = new URLSearchParams();
     if (format && format !== 'auto') params.set('format', format);
-    if (pool && pool !== 'all') params.set('pool', pool);
+    if (pool && pool !== 'smart_ru') params.set('pool', pool);
     if (proto && proto !== 'all') params.set('proto', proto);
     const qs = params.toString();
     return qs ? `${baseTrialUrl}?${qs}` : baseTrialUrl;
@@ -1362,12 +1429,20 @@ class TelegramPollingBot {
     chatId: number | string,
     msgId: number | undefined,
     format: string,
-    pool: string = 'all',
+    pool: string = 'smart_ru',
     proto: string = 'all'
   ) {
-    const cleanFmt = ['auto', 'base64', 'clash', 'sing-box'].includes(format) ? format : 'auto';
-    const cleanPool = pool === 'ru' ? 'ru' : 'all';
+    void this.syncMenuButton();
+    const cleanFmt = ['auto', 'base64', 'raw', 'clash', 'sing-box'].includes(format) ? format : 'auto';
+    const cleanPool = ['smart_ru', 'ru', 'tls_only', 'all'].includes(pool) ? pool : 'smart_ru';
     const cleanProto = ['all', 'vless', 'trojan', 'hysteria2', 'vmess', 'shadowsocks'].includes(proto) ? proto : 'all';
+
+    const poolLabels: Record<string, string> = {
+      smart_ru: 'Умный РФ + TLS OK',
+      ru: 'Только РФ / белые списки',
+      tls_only: 'Только TLS OK',
+      all: 'Весь пул',
+    };
 
     const trial = await getCurrentTrialInfo(this.baseUrlProvider());
     const url = this.buildFilteredTrialUrl(trial.url, cleanFmt, cleanPool, cleanProto);
@@ -1383,7 +1458,7 @@ class TelegramPollingBot {
       msgId,
       `🔑 <b>Пробная подписка (автосмена каждые 30 мин)</b>\n\n` +
         `Код: <code>${escapeHtml(trial.shortCode)}</code>\n` +
-        `Фильтры: ${escapeHtml(cleanFmt)} · ${cleanPool === 'ru' ? 'РФ/белые списки' : 'Все'} · ${escapeHtml(cleanProto.toUpperCase())}\n` +
+        `Фильтры: ${escapeHtml(cleanFmt)} · ${escapeHtml(poolLabels[cleanPool])} · ${escapeHtml(cleanProto.toUpperCase())}\n` +
         `Ссылка (нажмите для копирования):\n<code>${escapeHtml(url)}</code>\n` +
         `До смены: <b>${mins} мин ${secs} сек</b>\n${poolLine}`,
       trialKeyboard(cleanFmt, cleanPool, cleanProto, this.baseUrlProvider()),
@@ -1392,8 +1467,8 @@ class TelegramPollingBot {
   }
 
   private async sendTrialQrPhoto(chatId: number | string, format: string, pool: string, proto: string) {
-    const cleanFmt = ['auto', 'base64', 'clash', 'sing-box'].includes(format) ? format : 'auto';
-    const cleanPool = pool === 'ru' ? 'ru' : 'all';
+    const cleanFmt = ['auto', 'base64', 'raw', 'clash', 'sing-box'].includes(format) ? format : 'auto';
+    const cleanPool = ['smart_ru', 'ru', 'tls_only', 'all'].includes(pool) ? pool : 'smart_ru';
     const cleanProto = ['all', 'vless', 'trojan', 'hysteria2', 'vmess', 'shadowsocks'].includes(proto) ? proto : 'all';
     const trial = await getCurrentTrialInfo(this.baseUrlProvider());
     const url = this.buildFilteredTrialUrl(trial.url, cleanFmt, cleanPool, cleanProto);

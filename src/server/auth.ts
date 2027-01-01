@@ -3,7 +3,7 @@ import type { NextFunction, Request, Response } from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { verifyTelegramSessionToken } from './telegram.js';
+import { verifyTelegramSessionToken } from './telegram.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);

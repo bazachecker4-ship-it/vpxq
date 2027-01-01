@@ -134,14 +134,14 @@ export const AgentChatWidget: React.FC<Props> = ({
             <p className="font-notes text-sm text-[#252525]/80">
               Опишите задачу обычными словами — без жёстких команд. Агент поймёт устройство, уточнит детали при необходимости или сам проверит серверы, соберёт источники и выдаст ссылку.
             </p>
-            <div className="space-y-1.5 font-mono text-[11px]">
+            <div className="space-y-1.5 font-notes text-sm">
               {NATURAL_STARTERS.map((q) => (
                 <button
                   key={q}
                   type="button"
                   onClick={() => handlePickChip(q)}
                   disabled={busy}
-                  className="block w-full text-left px-3 py-2 border border-[#174A83]/25 bg-[#F4EBD8]/70 rounded hover:bg-[#174A83]/10 text-[#174A83] cursor-pointer disabled:opacity-40 leading-snug"
+                  className="block w-full text-left px-3 py-1.5 border border-dashed border-[#174A83]/45 rounded hover:border-[#174A83] hover:border-solid hover:bg-[#174A83]/5 text-[#174A83] cursor-pointer disabled:opacity-40 leading-snug"
                 >
                   {q}
                 </button>
@@ -157,12 +157,12 @@ export const AgentChatWidget: React.FC<Props> = ({
             return (
               <div key={m.id} className="space-y-2">
                 <div
-                  className={`p-3 rounded border text-xs space-y-2 ${
+                  className={`p-3 rounded border text-sm space-y-2 ${
                     m.role === 'user'
-                      ? 'bg-[#174A83] text-[#F4EBD8] border-[#174A83] ml-6 sm:ml-10'
+                      ? 'text-[#174A83] border-[#174A83] ml-6 sm:ml-10 bg-[#E89A36]/10'
                       : m.role === 'error'
-                      ? 'bg-[#C34438]/10 text-[#C34438] border-[#C34438]/40 mr-3 sm:mr-6'
-                      : 'bg-[#F4EBD8] text-[#252525] border-[#174A83]/30 mr-3 sm:mr-6'
+                      ? 'text-[#C34438] border-dashed border-[#C34438]/65 mr-3 sm:mr-6'
+                      : 'text-[#252525] border-dashed border-[#174A83]/40 mr-3 sm:mr-6'
                   }`}
                 >
                   {/* Live Progress Bar during analysis / tool execution */}
@@ -240,7 +240,7 @@ export const AgentChatWidget: React.FC<Props> = ({
 
                   {/* Interactive Trial Subscription Action Card inside chat */}
                   {m.trialAction && (
-                    <div className="border border-[#174A83]/35 bg-[#F8F3E9] p-2.5 rounded space-y-2 font-mono text-[11px]">
+                    <div className="border border-dashed border-[#174A83]/50 p-2.5 rounded space-y-2 font-mono text-[11px]">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="font-semibold text-[#174A83]">
                           Ключ готов · Код: {m.trialAction.shortCode}
@@ -263,7 +263,7 @@ export const AgentChatWidget: React.FC<Props> = ({
                               'Ссылка подписки из чата скопирована.'
                             )
                           }
-                          className="inline-flex items-center gap-1 px-2.5 py-1 bg-[#174A83] text-[#F4EBD8] rounded text-[10px] cursor-pointer whitespace-nowrap"
+                          className="ink-btn-primary inline-flex items-center gap-1 px-2.5 py-1 text-xs cursor-pointer whitespace-nowrap"
                         >
                           <Copy className="w-3 h-3" />
                           Копировать ссылку
@@ -302,7 +302,7 @@ export const AgentChatWidget: React.FC<Props> = ({
 
                   {/* Interactive Top-3 AI Pick Cards inside chat */}
                   {m.recommendation && m.recommendation.recommendations.length > 0 && (
-                    <div className="border border-[#174A83]/30 bg-[#F8F3E9] p-2.5 rounded space-y-1.5 font-mono text-[11px]">
+                    <div className="border border-dashed border-[#174A83]/45 p-2.5 rounded space-y-1.5 font-mono text-[11px]">
                       <div className="flex items-center gap-1 font-semibold text-[#174A83]">
                         <Sparkles className="w-3 h-3" />
                         <span>Подобранные узлы ({m.recommendation.recommendations.length})</span>
@@ -360,7 +360,7 @@ export const AgentChatWidget: React.FC<Props> = ({
                         key={chip}
                         type="button"
                         onClick={() => handlePickChip(chip)}
-                        className="px-2.5 py-1 rounded border border-[#174A83]/35 bg-[#F8F3E9] text-[#174A83] hover:bg-[#174A83]/10 cursor-pointer text-left"
+                        className="ink-btn-secondary px-2.5 py-1 text-xs cursor-pointer text-left"
                       >
                         {chip}
                       </button>
@@ -382,13 +382,13 @@ export const AgentChatWidget: React.FC<Props> = ({
           onChange={(e) => setDraft(e.target.value)}
           enterKeyHint="send"
           placeholder="Напишите задачу обычными словами…"
-          className="flex-1 min-w-0 px-3 py-2 text-base sm:text-xs font-mono bg-[#F4EBD8] border border-[#174A83]/40 rounded focus:outline-none focus:border-[#174A83]"
+          className="flex-1 min-w-0 px-3 py-2 text-base sm:text-sm font-notes border border-dashed border-[#174A83]/50 rounded focus:outline-none focus:border-[#174A83] focus:border-solid"
         />
         <button
           type="submit"
           disabled={busy || !draft.trim()}
           aria-label="Отправить сообщение"
-          className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-mono bg-[#174A83] text-[#F4EBD8] rounded hover:bg-[#174A83]/90 disabled:opacity-40 cursor-pointer shrink-0"
+          className="ink-btn-primary inline-flex items-center justify-center gap-1.5 px-4 py-2 text-sm disabled:opacity-40 cursor-pointer shrink-0"
         >
           {busy ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
         </button>

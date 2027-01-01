@@ -1,4 +1,4 @@
-import type { SystemSettings, VpnNode } from '../types/index.js';
+import type { SystemSettings, VpnNode } from '../types/index.ts';
 
 export function calculateNodeScore(
   node: VpnNode,

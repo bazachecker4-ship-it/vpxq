@@ -1,14 +1,15 @@
-import { ALL_REAL_SOURCES } from '../data/realSourcesCatalog.js';
-import type { SchedulerStatus } from '../types/index.js';
-import { AgentOrchestrator } from './agents.js';
-import { probeNode, updateNodeWithProbe } from './probers.js';
-import { realtimeHub } from './realtime.js';
-import { storage } from './storage.js';
+import { ALL_REAL_SOURCES } from '../data/realSourcesCatalog.ts';
+import type { SchedulerStatus } from '../types/index.ts';
+import { AgentOrchestrator } from './agents.ts';
+import { probeNode, updateNodeWithProbe } from './probers.ts';
+import { realtimeHub } from './realtime.ts';
+import { storage } from './storage.ts';
+import { workerPool } from './workerPool.ts';
 
 /**
  * Honest in-container periodic scheduler (Stage 1 Worker).
- * Rotates through the 66 verified GitHub feeds and runs real DNS/TCP/TLS probes
- * without blocking HTTP requests or overlapping concurrent ticks.
+ * Rotates through the 66 verified GitHub feeds and runs parallel 8-thread DNS/TCP/TLS probes
+ * via AsyncWorkerPool with per-host locking, backoff skipping, and continuous Top-30 upkeep.
  */
 class BackgroundScheduler {
   private timer: NodeJS.Timeout | null = null;
@@ -26,7 +27,7 @@ class BackgroundScheduler {
       mode: 'in-container',
       active: this.active,
       runningNow: this.runningNow,
-      intervalMinutes: storage.settings.probeIntervalMinutes || 15,
+      intervalMinutes: storage.settings.probeIntervalMinutes || 10,
       lastRunAt: this.lastRunAt,
       nextRunAt: this.nextRunAt,
       runsCount: this.runsCount,
@@ -34,6 +35,8 @@ class BackgroundScheduler {
       totalCatalogSources: ALL_REAL_SOURCES.length,
       lastSummary: this.lastSummary,
       lastError: this.lastError,
+      workerPool: workerPool.getStatus(),
+      topPoolSize: storage.getMaterializedTop30(true).length,
     };
   }
 
@@ -45,7 +48,7 @@ class BackgroundScheduler {
       kind: 'result',
       agent: 'SCHEDULER',
       title: 'Фоновый планировщик запущен',
-      message: `Интервал: каждые ${storage.settings.probeIntervalMinutes} мин · Автосбор по 2 фида из ${ALL_REAL_SOURCES.length} + проверка 5 узлов.`,
+      message: `Интервал: каждые ${storage.settings.probeIntervalMinutes} мин · Пул до ${workerPool.getLimit()} потоков (4 фида + 12 проб/цикл) · Непрерывный Топ-30.`,
     });
     return this.getStatus();
   }
@@ -74,7 +77,7 @@ class BackgroundScheduler {
 
   private scheduleNextTick() {
     if (!this.active) return;
-    const mins = Math.max(1, Math.min(1440, storage.settings.probeIntervalMinutes || 15));
+    const mins = Math.max(1, Math.min(1440, storage.settings.probeIntervalMinutes || 10));
     const ms = mins * 60_000;
     this.nextRunAt = new Date(Date.now() + ms).toISOString();
     this.timer = setTimeout(async () => {
@@ -95,61 +98,117 @@ class BackgroundScheduler {
       realtimeHub.pushAgentEntry({
         kind: 'thought',
         agent: 'SCHEDULER',
-        title: trigger === 'manual' ? 'Ручной цикл планировщика' : 'Плановый цикл обновления пула',
-        message: 'Выбираю следующую пару источников из каталога и отбираю непроверенные узлы для DNS/TCP/TLS-зонда.',
+        title: trigger === 'manual' ? 'Ручной параллельный цикл' : 'Плановый параллельный цикл',
+        message: `Запускаю сбор 4 фидов (ETag 304 + backoff) и параллельную проверку 12 узлов в пуле (${workerPool.getLimit()} потоков).`,
       });
 
-      // 1. Collect next 2 catalog feeds cleanly
+      // 1. Collect up to 4 eligible catalog feeds skipping hosts still in adaptive error backoff
+      const nowMs = Date.now();
       const batch: typeof ALL_REAL_SOURCES = [];
-      for (let i = 0; i < 2 && ALL_REAL_SOURCES.length > 0; i++) {
-        batch.push(ALL_REAL_SOURCES[this.sourceCursor % ALL_REAL_SOURCES.length]);
+      let scanned = 0;
+      while (batch.length < 4 && scanned < ALL_REAL_SOURCES.length && ALL_REAL_SOURCES.length > 0) {
+        const candidate = ALL_REAL_SOURCES[this.sourceCursor % ALL_REAL_SOURCES.length];
         this.sourceCursor = (this.sourceCursor + 1) % ALL_REAL_SOURCES.length;
+        scanned++;
+        const meta = storage.sourceFetchMeta.get(candidate.id);
+        if (meta && meta.nextAllowedAt > nowMs) {
+          continue;
+        }
+        batch.push(candidate);
       }
 
       let imported = 0;
+      let cached304 = 0;
       let errors = 0;
-      for (const entry of batch) {
-        const res = await AgentOrchestrator.ingestFromUrl(
-          { id: entry.id, name: entry.name, url: entry.url },
-          512 * 1024
-        );
-        const live = storage.sources.get(entry.id);
-        if (live) {
-          live.lastCheckedAt = res.run.timestamp;
-          live.status = res.run.status === 'error' ? 'error' : 'active';
-          live.totalNodes = res.run.importedCount;
-          live.quarantinedNodes = res.run.quarantinedCount;
-          live.duplicateNodes = res.run.duplicateCount;
-          live.lastError = res.run.errorMessage;
+
+      const fetchResults = await workerPool.mapConcurrent(
+        batch,
+        async (entry) => {
+          const res = await AgentOrchestrator.ingestFromUrl(
+            { id: entry.id, name: entry.name, url: entry.url },
+            512 * 1024
+          );
+          const live = storage.sources.get(entry.id);
+          if (live) {
+            live.lastCheckedAt = res.run.timestamp;
+            live.status = res.run.status === 'error' ? 'error' : 'active';
+            if (res.run.detectedFormat !== 'http-304-cached') {
+              live.totalNodes = res.run.importedCount;
+              live.quarantinedNodes = res.run.quarantinedCount;
+              live.duplicateNodes = res.run.duplicateCount;
+            }
+            live.lastError = res.run.errorMessage;
+          }
+          return res;
+        },
+        {
+          priority: trigger === 'manual' ? 'high' : 'background',
+          labelPrefix: 'sched-feed',
+          getHostKey: (entry) => {
+            try {
+              return new URL(entry.url).hostname;
+            } catch {
+              return entry.id;
+            }
+          },
         }
-        if (res.run.status === 'error') errors++;
-        imported += res.run.importedCount;
+      );
+
+      for (const item of fetchResults) {
+        if (!item.ok) {
+          errors++;
+        } else {
+          if (item.value.run.status === 'error') errors++;
+          if (item.value.run.detectedFormat === 'http-304-cached') cached304++;
+          imported += item.value.run.importedCount;
+        }
       }
 
-      // 2. Probe up to 5 untested or oldest-checked non-offline nodes
+      // 2. Probe up to 12 untested / oldest-checked / top candidates in parallel with per-host lock
       const candidates = Array.from(storage.nodes.values())
         .sort((a, b) => {
           if (a.probeStatus === 'untested' && b.probeStatus !== 'untested') return -1;
           if (a.probeStatus !== 'untested' && b.probeStatus === 'untested') return 1;
+          if (a.probeStatus !== 'offline' && b.probeStatus === 'offline') return -1;
+          if (a.probeStatus === 'offline' && b.probeStatus !== 'offline') return 1;
           return (a.lastChecked || '').localeCompare(b.lastChecked || '');
         })
-        .slice(0, 5);
+        .slice(0, 12);
 
       let tlsOk = 0;
       let tcpOk = 0;
       let offCount = 0;
-      for (const node of candidates) {
-        const probeRes = await probeNode(node);
-        const updated = updateNodeWithProbe(node, probeRes);
-        storage.nodes.set(updated.id, updated);
-        if (updated.probeStatus === 'handshake_ok') tlsOk++;
+
+      const probeResults = await workerPool.mapConcurrent(
+        candidates,
+        async (node) => {
+          const probeRes = await probeNode(node);
+          const updated = updateNodeWithProbe(node, probeRes);
+          storage.nodes.set(updated.id, updated);
+          return updated;
+        },
+        {
+          priority: trigger === 'manual' ? 'high' : 'background',
+          labelPrefix: 'sched-probe',
+          getHostKey: (node) => node.hostname,
+        }
+      );
+
+      for (const r of probeResults) {
+        if (!r.ok) continue;
+        const updated = r.value;
+        if (updated.probeStatus === 'handshake_ok' || updated.probeStatus === 'tunnel_ok') tlsOk++;
         else if (updated.probeStatus === 'reachable') tcpOk++;
         else if (updated.probeStatus === 'offline') offCount++;
       }
 
+      storage.markPoolMutated();
+      const pruned = storage.settings.autoHealEnabled ? storage.pruneOfflineNodes(2400) : 0;
+      const top30 = storage.getMaterializedTop30(true);
+
       this.runsCount += 1;
       this.lastRunAt = startedAt;
-      this.lastSummary = `Фидов: ${batch.length} (+${imported} узлов, ошибок ${errors}) · Пробы: ${candidates.length} (TLS ${tlsOk}, TCP ${tcpOk}, Offline ${offCount})`;
+      this.lastSummary = `Фидов: ${batch.length} (+${imported}, 304: ${cached304}, err: ${errors}) · Пробы: ${candidates.length} (TLS ${tlsOk}, TCP ${tcpOk}, Off ${offCount}) · Топ-30: ${top30.length}${pruned > 0 ? ` · Очищено: ${pruned}` : ''}`;
 
       storage.emitEvent({
         type: 'agent',
@@ -179,3 +238,4 @@ class BackgroundScheduler {
 }
 
 export const backgroundScheduler = new BackgroundScheduler();
+

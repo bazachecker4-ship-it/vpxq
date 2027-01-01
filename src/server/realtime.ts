@@ -234,6 +234,28 @@ class RealtimeHub {
       return;
     }
 
+    if (msg.type === 'cursor:click') {
+      const x = Number(msg.x);
+      const y = Number(msg.y);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+      const cx = Math.max(0, Math.min(1, x));
+      const cy = Math.max(0, Math.min(1, y));
+      entry.user.cursorX = cx;
+      entry.user.cursorY = cy;
+      entry.user.cursorVisible = true;
+      this.broadcastExcept(clientId, {
+        type: 'cursor:click',
+        id: `clk_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+        userId: clientId,
+        displayName: entry.user.displayName,
+        color: entry.user.color,
+        x: cx,
+        y: cy,
+        ts: Date.now(),
+      });
+      return;
+    }
+
     if (msg.type === 'user:identify') {
       const rawName = String(msg.displayName || '').trim().replace(/[<>\n\r]/g, '').slice(0, 32);
       const authType = msg.authType === 'telegram' || msg.authType === 'google' ? msg.authType : 'guest';

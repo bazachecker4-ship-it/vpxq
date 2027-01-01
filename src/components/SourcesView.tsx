@@ -478,10 +478,10 @@ export const SourcesView: React.FC<Props> = ({
           <button
             key={t.id}
             onClick={() => setSubTab(t.id as any)}
-            className={`px-3.5 py-1.5 text-xs font-mono rounded border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            className={`px-3 py-1 text-sm font-notes rounded border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               subTab === t.id
-                ? 'bg-[#174A83] text-[#F4EBD8] border-[#174A83]'
-                : 'bg-[#F8F3E9] text-[#174A83] border-[#174A83]/40 hover:bg-[#174A83]/10'
+                ? 'border-[#174A83] text-[#174A83] font-semibold wavy-ink-underline pen-underline'
+                : 'border-dashed border-[#174A83]/40 text-[#174A83]/85 hover:border-[#174A83]'
             }`}
           >
             {t.label}
@@ -517,19 +517,19 @@ export const SourcesView: React.FC<Props> = ({
                   onChange={(e) => setName(e.target.value)}
                   placeholder="Название источника"
                   maxLength={128}
-                  className="md:col-span-1 px-3 py-2 text-xs font-mono bg-[#F4EBD8] border border-[#174A83]/40 rounded focus:outline-none focus:border-[#174A83]"
+                  className="md:col-span-1 px-3 py-2 text-sm font-notes border border-dashed border-[#174A83]/50 rounded focus:outline-none focus:border-[#174A83]"
                 />
                 <input
                   value={url}
                   onChange={(e) => setUrl(e.target.value)}
                   placeholder="https://raw.githubusercontent.com/..."
                   maxLength={1024}
-                  className="md:col-span-2 px-3 py-2 text-xs font-mono bg-[#F4EBD8] border border-[#174A83]/40 rounded focus:outline-none focus:border-[#174A83]"
+                  className="md:col-span-2 px-3 py-2 text-xs font-mono border border-dashed border-[#174A83]/50 rounded focus:outline-none focus:border-[#174A83]"
                 />
                 <select
                   value={sourceType}
                   onChange={(e) => setSourceType(e.target.value as SourceType)}
-                  className="px-3 py-2 text-xs font-mono bg-[#F4EBD8] border border-[#174A83]/40 rounded focus:outline-none focus:border-[#174A83]"
+                  className="px-3 py-2 text-sm font-notes border border-dashed border-[#174A83]/50 rounded focus:outline-none focus:border-[#174A83]"
                 >
                   <option value="raw_url">raw_url</option>
                   <option value="github">github</option>
@@ -544,12 +544,12 @@ export const SourcesView: React.FC<Props> = ({
                   onChange={(e) => setNotes(e.target.value)}
                   placeholder="Примечание инженера (опционально)"
                   maxLength={512}
-                  className="flex-1 px-3 py-2 text-xs font-mono bg-[#F4EBD8] border border-[#174A83]/40 rounded focus:outline-none focus:border-[#174A83]"
+                  className="flex-1 px-3 py-2 text-sm font-notes border border-dashed border-[#174A83]/50 rounded focus:outline-none focus:border-[#174A83]"
                 />
                 <button
                   type="submit"
                   disabled={busy === 'add'}
-                  className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-mono bg-[#174A83] text-[#F4EBD8] rounded hover:bg-[#174A83]/90 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+                  className="ink-btn-primary inline-flex items-center justify-center gap-2 px-4 py-1.5 text-sm disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <Plus className="w-3.5 h-3.5" />
                   Save Source (pending)
@@ -560,8 +560,8 @@ export const SourcesView: React.FC<Props> = ({
 
           <div className="notebook-card overflow-hidden">
             {sources.length > 0 && (
-              <div className="px-4 py-3 border-b border-[#174A83]/20 bg-[#F4EBD8]/60 flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-1.5 font-mono text-xs">
+              <div className="px-4 py-3 border-b border-dashed border-[#174A83]/30 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5 font-notes text-sm">
                   {(
                     [
                       { id: 'all', label: `Все (${sources.length})` },
@@ -573,10 +573,10 @@ export const SourcesView: React.FC<Props> = ({
                     <button
                       key={f.id}
                       onClick={() => setSourceStatusFilter(f.id)}
-                      className={`px-2.5 py-1 rounded border cursor-pointer transition-colors ${
+                      className={`px-2.5 py-0.5 rounded border cursor-pointer transition-colors ${
                         sourceStatusFilter === f.id
-                          ? 'bg-[#174A83] text-[#F4EBD8] border-[#174A83]'
-                          : 'border-[#174A83]/30 text-[#174A83] hover:bg-[#174A83]/10'
+                          ? 'border-[#174A83] text-[#174A83] font-semibold pen-underline'
+                          : 'border-dashed border-[#174A83]/35 text-[#174A83]/85 hover:border-[#174A83]'
                       }`}
                     >
                       {f.label}
@@ -655,7 +655,7 @@ export const SourcesView: React.FC<Props> = ({
                                   onClick={() => handleFetchAndParse(src)}
                                   disabled={busy === src.id}
                                   title="Fetch & Parse"
-                                  className="px-2 py-1 border border-[#174A83] text-[#174A83] rounded hover:bg-[#174A83] hover:text-[#F4EBD8] transition-colors cursor-pointer disabled:opacity-40"
+                                  className="px-2 py-1 border border-dashed border-[#174A83]/60 text-[#174A83] rounded hover:bg-[#174A83]/10 transition-colors cursor-pointer disabled:opacity-40"
                                 >
                                   <Download className="w-3.5 h-3.5" />
                                 </button>
@@ -663,7 +663,7 @@ export const SourcesView: React.FC<Props> = ({
                               <button
                                 onClick={() => handleToggleStatus(src)}
                                 disabled={busy === src.id}
-                                className="px-2 py-1 border border-[#174A83]/50 text-[#252525] rounded hover:bg-[#174A83]/10 cursor-pointer disabled:opacity-40"
+                                className="px-2 py-1 border border-dashed border-[#174A83]/50 text-[#252525] rounded hover:bg-[#174A83]/10 cursor-pointer disabled:opacity-40 font-notes text-xs"
                               >
                                 {src.status === 'active' ? 'Disable' : 'Enable'}
                               </button>
@@ -671,7 +671,7 @@ export const SourcesView: React.FC<Props> = ({
                                 onClick={() => handleDeleteSource(src)}
                                 disabled={busy === src.id}
                                 title="Delete"
-                                className="px-2 py-1 border border-[#C34438]/60 text-[#C34438] rounded hover:bg-[#C34438] hover:text-[#F4EBD8] cursor-pointer disabled:opacity-40"
+                                className="px-2 py-1 border border-dashed border-[#C34438]/60 text-[#C34438] rounded hover:bg-[#C34438]/10 cursor-pointer disabled:opacity-40"
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
                               </button>
@@ -701,19 +701,19 @@ export const SourcesView: React.FC<Props> = ({
             onChange={(e) => setImportName(e.target.value)}
             placeholder="Метка партии импорта (например: Test Batch 01)"
             maxLength={128}
-            className="w-full px-3 py-2 text-xs font-mono bg-[#F4EBD8] border border-[#174A83]/40 rounded focus:outline-none focus:border-[#174A83]"
+            className="w-full px-3 py-2 text-sm font-notes border border-dashed border-[#174A83]/50 rounded focus:outline-none focus:border-[#174A83]"
           />
           <textarea
             value={rawContent}
             onChange={(e) => setRawContent(e.target.value)}
             rows={9}
             placeholder="Вставьте URI-строки (vless://, trojan://, ss://...), Base64, Clash YAML или sing-box JSON..."
-            className="w-full px-3 py-2 text-xs font-mono bg-[#F4EBD8] border border-[#174A83]/40 rounded focus:outline-none focus:border-[#174A83]"
+            className="w-full px-3 py-2 text-xs font-mono border border-dashed border-[#174A83]/50 rounded focus:outline-none focus:border-[#174A83]"
           />
           <button
             type="submit"
             disabled={!isAdmin || busy === 'import' || !rawContent.trim()}
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-mono bg-[#174A83] text-[#F4EBD8] rounded hover:bg-[#174A83]/90 disabled:opacity-40 cursor-pointer"
+            className="ink-btn-primary inline-flex items-center gap-2 px-4 py-1.5 text-sm disabled:opacity-40 cursor-pointer"
           >
             {busy === 'import' ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
             Parse, Deduplicate & Save
@@ -728,12 +728,12 @@ export const SourcesView: React.FC<Props> = ({
               value={discoverQuery}
               onChange={(e) => setDiscoverQuery(e.target.value)}
               placeholder="Поисковый запрос для GitHub API"
-              className="flex-1 px-3 py-2 text-xs font-mono bg-[#F4EBD8] border border-[#174A83]/40 rounded focus:outline-none focus:border-[#174A83]"
+              className="flex-1 px-3 py-2 text-sm font-notes border border-dashed border-[#174A83]/50 rounded focus:outline-none focus:border-[#174A83]"
             />
             <button
               type="submit"
               disabled={!isAdmin || busy === 'discover'}
-              className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-mono bg-[#174A83] text-[#F4EBD8] rounded hover:bg-[#174A83]/90 disabled:opacity-40 whitespace-nowrap shrink-0 cursor-pointer"
+              className="ink-btn-primary inline-flex items-center justify-center gap-2 px-4 py-1.5 text-sm disabled:opacity-40 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Search className="w-3.5 h-3.5" />
               Search Public GitHub
@@ -767,7 +767,7 @@ export const SourcesView: React.FC<Props> = ({
                     <button
                       onClick={() => handleAddDiscovered(repo)}
                       disabled={!isAdmin || busy === repo.url}
-                      className="px-3 py-1 text-xs font-mono border border-[#174A83] text-[#174A83] rounded hover:bg-[#174A83] hover:text-[#F4EBD8] cursor-pointer disabled:opacity-40"
+                      className="ink-btn-secondary px-3 py-1 text-xs cursor-pointer disabled:opacity-40"
                     >
                       Add as pending
                     </button>
@@ -782,14 +782,14 @@ export const SourcesView: React.FC<Props> = ({
       {subTab === 'quarantine' && (
         <div className="notebook-card overflow-hidden">
           {quarantineItems.length > 0 && isAdmin && (
-            <div className="px-4 py-3 border-b border-[#C34438]/25 bg-[#F4EBD8]/60 flex items-center justify-between gap-3">
-              <span className="font-mono text-xs text-[#252525]/75">
-                Записей в карантине: <strong className="text-[#C34438] tabular-nums">{quarantineItems.length}</strong>
+            <div className="px-4 py-3 border-b border-dashed border-[#C34438]/35 flex items-center justify-between gap-3">
+              <span className="font-notes text-sm text-[#252525]/80">
+                Записей в карантине: <strong className="font-mono text-[#C34438] tabular-nums">{quarantineItems.length}</strong>
               </span>
               <button
                 onClick={() => void handleClearQuarantine()}
                 disabled={busy !== null}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-mono border border-[#C34438] text-[#C34438] rounded hover:bg-[#C34438] hover:text-[#F4EBD8] disabled:opacity-40 cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3 py-1 text-sm font-notes border border-dashed border-[#C34438] text-[#C34438] rounded hover:bg-[#C34438]/10 disabled:opacity-40 cursor-pointer"
               >
                 <Trash2 className="w-3.5 h-3.5" />
                 Очистить карантин
@@ -822,7 +822,7 @@ export const SourcesView: React.FC<Props> = ({
                         await deleteQuarantineItem(item.id);
                         await onDataChanged();
                       }}
-                      className="px-2 py-1 text-xs font-mono border border-[#C34438]/60 text-[#C34438] rounded hover:bg-[#C34438] hover:text-[#F4EBD8] shrink-0 cursor-pointer"
+                      className="px-2 py-0.5 text-xs font-notes border border-dashed border-[#C34438]/60 text-[#C34438] rounded hover:bg-[#C34438]/10 shrink-0 cursor-pointer"
                     >
                       Dismiss
                     </button>
@@ -892,7 +892,7 @@ export const SourcesView: React.FC<Props> = ({
                   <button
                     onClick={() => void handleImportCatalogToFirestore(catalogCategory)}
                     disabled={busy !== null}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-mono border border-[#174A83] text-[#174A83] rounded hover:bg-[#174A83]/10 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+                    className="ink-btn-secondary inline-flex items-center gap-1.5 px-3 py-1 text-sm disabled:opacity-40 cursor-pointer whitespace-nowrap"
                   >
                     <Download className="w-3.5 h-3.5" />
                     {busy === 'catalog_import' ? 'Сохраняю…' : 'Сохранить в Firestore'}
@@ -900,7 +900,7 @@ export const SourcesView: React.FC<Props> = ({
                   <button
                     onClick={() => void handleCollectBatch(catalogCategory)}
                     disabled={busy !== null}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-mono bg-[#174A83] text-[#F4EBD8] rounded hover:bg-[#174A83]/90 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+                    className="ink-btn-primary inline-flex items-center gap-1.5 px-3 py-1 text-sm disabled:opacity-40 cursor-pointer whitespace-nowrap"
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${busy === 'batch_collect' ? 'animate-spin' : ''}`} />
                     {busy === 'batch_collect'
@@ -951,10 +951,10 @@ export const SourcesView: React.FC<Props> = ({
                     setCatalogCategory(cat.id as any);
                     setBatchOffset(0);
                   }}
-                  className={`px-3 py-1 rounded border cursor-pointer ${
+                  className={`px-3 py-1 rounded border cursor-pointer font-notes text-sm ${
                     catalogCategory === cat.id
-                      ? 'bg-[#174A83] text-[#F4EBD8] border-[#174A83]'
-                      : 'border-[#174A83]/30 text-[#174A83] hover:bg-[#174A83]/10'
+                      ? 'border-[#174A83] text-[#174A83] font-semibold pen-underline'
+                      : 'border-dashed border-[#174A83]/35 text-[#174A83]/85 hover:border-[#174A83]'
                   }`}
                 >
                   {cat.label}
@@ -1004,7 +1004,7 @@ export const SourcesView: React.FC<Props> = ({
                       <button
                         onClick={() => void handleFetchCatalogEntry(entry)}
                         disabled={!isAdmin || busy !== null}
-                        className="px-2.5 py-1 text-[11px] border border-[#174A83] text-[#174A83] rounded hover:bg-[#174A83] hover:text-[#F4EBD8] disabled:opacity-40 cursor-pointer"
+                        className="ink-btn-secondary px-2.5 py-0.5 text-xs disabled:opacity-40 cursor-pointer"
                       >
                         {busy === entry.id ? 'Сбор…' : 'Собрать'}
                       </button>

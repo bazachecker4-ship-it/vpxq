@@ -8,7 +8,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { Activity, ArrowRight, Pause, Play, RefreshCw, ShieldCheck, Zap } from 'lucide-react';
+import { Activity, ArrowRight, Cpu, Pause, Play, RefreshCw, ShieldCheck, Trash2, Zap } from 'lucide-react';
 import type { MonitoringEvent, QuarantineItem, SchedulerStatus, Source, VpnNode } from '../types';
 import { CircuitDrawn } from './NotebookSketch';
 
@@ -28,6 +28,7 @@ interface Props {
   onRefresh: () => void;
   onNavigate: (tab: string) => void;
   onSchedulerAction?: (action: 'start' | 'stop' | 'run-now') => Promise<void>;
+  onWorkerPoolAction?: (action: 'pause-queue' | 'resume-queue' | 'drain-queue' | 'concurrency', limit?: number) => Promise<void>;
 }
 
 export const DashboardView: React.FC<Props> = ({
@@ -41,6 +42,7 @@ export const DashboardView: React.FC<Props> = ({
   onRefresh,
   onNavigate,
   onSchedulerAction,
+  onWorkerPoolAction,
 }) => {
   const [schedBusy, setSchedBusy] = React.useState(false);
 
@@ -49,6 +51,19 @@ export const DashboardView: React.FC<Props> = ({
     setSchedBusy(true);
     try {
       await onSchedulerAction(action);
+    } finally {
+      setSchedBusy(false);
+    }
+  };
+
+  const triggerQueue = async (
+    action: 'pause-queue' | 'resume-queue' | 'drain-queue' | 'concurrency',
+    limit?: number
+  ) => {
+    if (!onWorkerPoolAction || !isAdmin) return;
+    setSchedBusy(true);
+    try {
+      await onWorkerPoolAction(action, limit);
     } finally {
       setSchedBusy(false);
     }
@@ -112,14 +127,14 @@ export const DashboardView: React.FC<Props> = ({
         <div className="flex items-center gap-3 shrink-0">
           <button
             onClick={onRefresh}
-            className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-mono border border-[#174A83] text-[#174A83] hover:bg-[#174A83]/10 rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="ink-btn-secondary inline-flex items-center gap-2 px-3.5 py-1.5 text-sm whitespace-nowrap shrink-0 cursor-pointer"
           >
             <RefreshCw className="w-3.5 h-3.5" />
             Refresh Data
           </button>
           <button
             onClick={() => onNavigate('sources')}
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-mono bg-[#174A83] text-[#F4EBD8] hover:bg-[#174A83]/90 rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="ink-btn-primary inline-flex items-center gap-2 px-4 py-1.5 text-sm whitespace-nowrap shrink-0 cursor-pointer"
           >
             Source Engine
             <ArrowRight className="w-3.5 h-3.5" />
@@ -253,7 +268,7 @@ export const DashboardView: React.FC<Props> = ({
           </div>
 
           {/* In-Container Scheduler Telemetry & Admin Controls */}
-          <div className="p-3.5 border border-[#174A83]/25 bg-[#F4EBD8]/70 rounded space-y-2.5">
+          <div className="p-3.5 border border-dashed border-[#174A83]/45 rounded space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="font-mono text-xs font-semibold text-[#174A83]">
                 Авто-планировщик цикла (In-Container)
@@ -298,6 +313,59 @@ export const DashboardView: React.FC<Props> = ({
               </div>
             )}
 
+            {scheduler?.workerPool && (
+              <div className="border-t border-dashed border-[#174A83]/20 pt-2 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
+                  <span className="inline-flex items-center gap-1.5 text-[#174A83] font-semibold">
+                    <Cpu className="w-3.5 h-3.5" />
+                    Пул потоков: {scheduler.workerPool.activeWorkers} / {scheduler.workerPool.concurrencyLimit}
+                  </span>
+                  <span className={scheduler.workerPool.paused ? 'text-[#C34438] font-semibold' : 'text-[#397A55]'}>
+                    {scheduler.workerPool.paused ? 'BG QUEUE PAUSED' : 'BALANCED POOL'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-[10px] text-[#252525]/75">
+                  <div>High/BG: <strong className="tabular-nums">{scheduler.workerPool.highPriorityQueue}/{scheduler.workerPool.backgroundQueue}</strong></div>
+                  <div>ETag 304: <strong className="tabular-nums text-[#397A55]">{scheduler.workerPool.etagCacheHits}</strong></div>
+                  <div>Средн. таск: <strong className="tabular-nums">{scheduler.workerPool.averageTaskMs} ms</strong></div>
+                  <div>Топ-30 индекс: <strong className="tabular-nums">{scheduler.topPoolSize ?? 0}</strong></div>
+                </div>
+                {isAdmin && onWorkerPoolAction && (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                    {[2, 4, 8].map((lim) => (
+                      <button
+                        key={lim}
+                        onClick={() => void triggerQueue('concurrency', lim)}
+                        disabled={schedBusy}
+                        className={`px-2 py-0.5 text-xs font-notes rounded border cursor-pointer ${
+                          scheduler.workerPool?.concurrencyLimit === lim
+                            ? 'border-[#174A83] text-[#174A83] font-semibold pen-underline'
+                            : 'border-dashed border-[#174A83]/35 text-[#174A83]/85 hover:border-[#174A83]'
+                        }`}
+                      >
+                        {lim} потоков
+                      </button>
+                    ))}
+                    <button
+                      onClick={() => void triggerQueue(scheduler.workerPool?.paused ? 'resume-queue' : 'pause-queue')}
+                      disabled={schedBusy}
+                      className="px-2 py-0.5 text-[10px] font-mono rounded border border-[#E89A36] text-[#252525] hover:bg-[#E89A36]/15 cursor-pointer"
+                    >
+                      {scheduler.workerPool.paused ? 'Возобновить BG' : 'Пауза BG'}
+                    </button>
+                    <button
+                      onClick={() => void triggerQueue('drain-queue')}
+                      disabled={schedBusy || scheduler.workerPool.backgroundQueue === 0}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-mono rounded border border-[#C34438]/50 text-[#C34438] hover:bg-[#C34438]/10 disabled:opacity-40 cursor-pointer"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      Сбросить очередь
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
             {isAdmin && onSchedulerAction && (
               <div className="flex flex-wrap items-center gap-2 pt-1">
                 {scheduler?.active ? (
@@ -322,7 +390,7 @@ export const DashboardView: React.FC<Props> = ({
                 <button
                   onClick={() => void triggerSched('run-now')}
                   disabled={schedBusy || Boolean(scheduler?.runningNow)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-mono bg-[#174A83] text-[#F4EBD8] rounded hover:bg-[#174A83]/90 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-mono ink-btn-primary rounded disabled:opacity-40 cursor-pointer whitespace-nowrap"
                 >
                   <Zap className={`w-3.5 h-3.5 ${scheduler?.runningNow ? 'animate-pulse' : ''}`} />
                   Запустить цикл сейчас

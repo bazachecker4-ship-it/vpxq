@@ -7,7 +7,10 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   Activity,
+  BookOpen,
   Bot,
+  ChevronDown,
+  ChevronUp,
   Database,
   FlaskConical,
   Globe,
@@ -16,8 +19,8 @@ import {
   Link2,
   LogOut,
   Map as MapIcon,
-  Menu,
   MessageSquare,
+  MousePointer2,
   RefreshCw,
   Search,
   Send,
@@ -60,7 +63,7 @@ import {
   NotImplementedView,
   SettingsView,
 } from './components/SecondaryViews';
-import { AntennaSchematic } from './components/NotebookSketch';
+import { AntennaSchematic, NotebookInkFilter } from './components/NotebookSketch';
 import type {
   Agent,
   AiNodeRecommendation,
@@ -167,6 +170,8 @@ function NexusApp() {
 
   const [activeTab, setActiveTab] = useState<TabId>('home');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [showMoreTabs, setShowMoreTabs] = useState(false);
+  const [cursorsEnabled, setCursorsEnabled] = useState(true);
   const [cmdPaletteOpen, setCmdPaletteOpen] = useState(false);
 
   const handleMiniAppBack = useCallback(() => {
@@ -472,9 +477,35 @@ function NexusApp() {
     }
   };
 
+  const handleWorkerPoolAction = async (
+    action: 'pause-queue' | 'resume-queue' | 'drain-queue' | 'concurrency',
+    limit?: number
+  ) => {
+    try {
+      if (action === 'drain-queue') {
+        const res = await apiFetch<{ dropped: number; status: SchedulerStatus }>('/api/scheduler/drain-queue', {
+          method: 'POST',
+        });
+        setScheduler(res.status);
+        pushToast(`Фоновая очередь очищена (снято задач: ${res.dropped}).`, 'info');
+        return;
+      }
+      const status = await apiFetch<SchedulerStatus>(`/api/scheduler/${action}`, {
+        method: 'POST',
+        body: action === 'concurrency' ? JSON.stringify({ limit }) : undefined,
+      });
+      setScheduler(status);
+      if (action === 'pause-queue') pushToast('Фоновая очередь потоков приостановлена (High-priority активен).', 'info');
+      else if (action === 'resume-queue') pushToast('Фоновая очередь потоков возобновлена.', 'ok');
+      else if (action === 'concurrency') pushToast(`Лимит пула потоков установлен: ${limit}.`, 'ok');
+    } catch (err: any) {
+      pushToast(err?.message || 'Ошибка управления очередью потоков', 'err');
+    }
+  };
+
   const handleQuickProbeSample = async () => {
     try {
-      pushToast('Проверяю 5 узлов (DNS / TCP / TLS)…', 'info');
+      pushToast('Параллельно проверяю до 8 узлов (DNS / TCP / TLS)…', 'info');
       const res = await apiFetch<{
         probed: number;
         summary?: { tlsOk: number; tcpOk: number; offline: number };
@@ -516,222 +547,186 @@ function NexusApp() {
         }));
 
   return (
-    <div className="min-h-screen tg-viewport-root flex flex-col lg:flex-row">
-      {/* Real-time multiplayer cursors overlay */}
-      <LiveCursors users={realtime.users} selfId={realtime.selfId} />
+    <div className="min-h-screen tg-viewport-root flex flex-col">
+      <NotebookInkFilter />
+      {/* Real-time multiplayer pen cursors, ink trails & click ripples */}
+      <LiveCursors
+        users={realtime.users}
+        selfId={realtime.selfId}
+        ripples={realtime.ripples}
+        trails={realtime.trails}
+        enabled={cursorsEnabled}
+      />
 
-      {/* Mobile drawer backdrop */}
-      {mobileMenuOpen && (
-        <div
-          className="fixed inset-0 bg-[#252525]/40 z-40 lg:hidden"
-          onClick={() => setMobileMenuOpen(false)}
-          aria-hidden="true"
-        />
-      )}
-
-      {/* Sidebar */}
-      <aside
-        className={`fixed lg:sticky top-0 left-0 z-50 h-screen w-60 shrink-0 bg-[#EFE4CC] border-r border-[#174A83]/25 flex flex-col transition-transform duration-200 lg:translate-x-0 ${
-          mobileMenuOpen ? 'translate-x-0' : '-translate-x-full'
-        }`}
-      >
-        <div className="h-14 px-4 border-b border-[#174A83]/25 flex items-center justify-between gap-2 shrink-0">
-          <div className="flex items-center gap-2 min-w-0">
-            <AntennaSchematic className="w-8 h-8 shrink-0" />
-            <div className="min-w-0">
-              <div className="font-handwriting text-2xl font-bold text-[#174A83] leading-none truncate">
-                NEXUS VPN
+      {/* Unified Notebook Sheet (no left sidebar — menu lives inside the notebook) */}
+      <div className="notebook-page-shell flex-1 w-full max-w-5xl mx-auto px-3 sm:px-6 lg:pl-12 lg:pr-8 pt-2.5 sm:pt-4 pb-24 lg:pb-12 flex flex-col gap-4">
+        {/* Compact inner notebook header */}
+        <header className="pt-1 pb-2.5 border-b border-dashed border-[#174A83]/40 flex flex-col gap-2.5 shrink-0">
+          <div className="flex items-center justify-between gap-2">
+            {/* Brand + active sheet title + live online count */}
+            <button
+              onClick={() => handleNavigate('home')}
+              className="flex items-center gap-2 min-w-0 text-left cursor-pointer group"
+              title="На главную страницу тетради"
+            >
+              <AntennaSchematic className="w-7 h-7 sm:w-8 sm:h-8 shrink-0" />
+              <div className="min-w-0 flex items-baseline gap-2">
+                <span className="font-handwriting text-2xl sm:text-3xl font-bold text-[#174A83] leading-none whitespace-nowrap paper-halo group-hover:wavy-ink-underline">
+                  NEXUS VPN
+                </span>
+                <span className="hidden sm:inline font-mono text-[10px] text-[#252525]/60 whitespace-nowrap">
+                  онлайн: {realtime.onlineCount}
+                </span>
               </div>
-              <div className="font-mono text-[10px] text-[#252525]/60 truncate">
-                Онлайн: {realtime.onlineCount}
+            </button>
+
+            {/* Right controls — transparent ink outlined, handwritten text */}
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+              <button
+                onClick={() => {
+                  miniApp.haptic('light');
+                  setCursorsEnabled((v) => !v);
+                }}
+                className={`inline-flex items-center gap-1 px-2 py-1 text-xs font-notes rounded cursor-pointer whitespace-nowrap shrink-0 transition-colors border ${
+                  cursorsEnabled
+                    ? 'border-[#174A83]/55 text-[#174A83] wavy-ink-underline'
+                    : 'border-dashed border-[#174A83]/30 text-[#252525]/55'
+                }`}
+                title={cursorsEnabled ? 'Скрыть курсоры других пользователей' : 'Показать курсоры других пользователей'}
+              >
+                <MousePointer2 className="w-3.5 h-3.5 shrink-0" />
+                <span className="hidden sm:inline">Курсоры</span>
+                <span className="font-mono text-[10px] tabular-nums">{Math.max(0, realtime.onlineCount - 1)}</span>
+              </button>
+
+              <button
+                onClick={() => setCmdPaletteOpen(true)}
+                className="inline-flex items-center gap-1.5 px-2 py-1 text-xs font-notes border border-dashed border-[#174A83]/45 text-[#174A83] rounded hover:border-[#174A83] hover:bg-[#174A83]/5 cursor-pointer whitespace-nowrap shrink-0"
+                title="Быстрый поиск (Ctrl+K)"
+                aria-label="Быстрый поиск"
+              >
+                <Search className="w-3.5 h-3.5 shrink-0" />
+                <span className="hidden md:inline">Поиск</span>
+                <kbd className="hidden lg:inline font-mono text-[10px] text-[#174A83]/70">⌘K</kbd>
+              </button>
+
+              <button
+                onClick={() => void (user ? loadCabinetData() : loadPublicOverview())}
+                disabled={loadingData}
+                className="inline-flex items-center gap-1 px-2 py-1 text-xs font-notes border border-dashed border-[#174A83]/45 text-[#174A83] rounded hover:border-[#174A83] hover:bg-[#174A83]/5 disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
+                title="Обновить"
+                aria-label="Обновить данные"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loadingData ? 'animate-spin' : ''}`} />
+                <span className="hidden sm:inline">Обновить</span>
+              </button>
+
+              {isSignedInAny ? (
+                <button
+                  onClick={handleSignOutAll}
+                  className="inline-flex items-center gap-1 px-2 py-1 text-xs font-notes border border-dashed border-[#C34438]/55 text-[#C34438] rounded hover:bg-[#C34438]/5 cursor-pointer whitespace-nowrap shrink-0"
+                  title="Выйти"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Выйти</span>
+                </button>
+              ) : (
+                <button
+                  onClick={() => handleNavigate('telegram')}
+                  className="ink-btn-primary inline-flex items-center gap-1 px-2.5 py-1 text-xs sm:text-sm cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Send className="w-3.5 h-3.5 shrink-0" />
+                  <span className="hidden sm:inline">Войти</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Inner Notebook Index Menu (horizontal scrollable tabs directly on grid paper) */}
+          <nav aria-label="Разделы тетради" className="space-y-1.5">
+            <div className="flex items-center gap-1.5 sm:gap-2 overflow-x-auto no-scrollbar pb-0.5">
+              {[...PUBLIC_NAV, ...CABINET_NAV].map((item) => {
+                const Icon = item.icon;
+                const active = activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    onClick={() => {
+                      miniApp.haptic('light');
+                      handleNavigate(item.id);
+                    }}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-sm font-notes whitespace-nowrap shrink-0 cursor-pointer transition-colors border ${
+                      active
+                        ? 'border-[#174A83] text-[#174A83] font-semibold pen-underline wavy-ink-underline'
+                        : 'border-transparent text-[#252525]/80 hover:text-[#174A83] hover:border-dashed hover:border-[#174A83]/40'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5 shrink-0" />
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
+
+              <button
+                onClick={() => setShowMoreTabs((v) => !v)}
+                className="inline-flex items-center gap-1 px-2 py-1 text-xs font-notes text-[#174A83]/80 border border-dashed border-[#174A83]/35 rounded hover:border-[#174A83] hover:text-[#174A83] whitespace-nowrap shrink-0 cursor-pointer ml-auto"
+                aria-expanded={showMoreTabs}
+              >
+                <BookOpen className="w-3.5 h-3.5 shrink-0" />
+                <span>Ещё листы</span>
+                {showMoreTabs ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+              </button>
+            </div>
+
+            {showMoreTabs && (
+              <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-dotted border-[#174A83]/30">
+                <span className="font-script text-xs text-[#252525]/60 mr-1">Черновики фаз:</span>
+                {PLANNED_NAV.map((item) => {
+                  const Icon = item.icon;
+                  const active = activeTab === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      onClick={() => {
+                        miniApp.haptic('light');
+                        handleNavigate(item.id);
+                      }}
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 text-xs font-notes rounded border cursor-pointer whitespace-nowrap ${
+                        active
+                          ? 'border-[#174A83] text-[#174A83] pen-underline'
+                          : 'border-dashed border-[#174A83]/30 text-[#252525]/70 hover:text-[#174A83]'
+                      }`}
+                    >
+                      <Icon className="w-3 h-3 shrink-0" />
+                      <span>{item.label}</span>
+                      {item.phase && <span className="font-mono text-[9px] text-[#C34438]/80">{item.phase}</span>}
+                    </button>
+                  );
+                })}
+                <span className="ml-auto font-notes text-xs text-[#174A83]/75 truncate max-w-[200px]">
+                  {displayName} · {user ? `Google (${userRole})` : tgUser ? 'Telegram' : 'Гость'} · {country?.countryCode || '—'}
+                </span>
               </div>
-            </div>
-          </div>
-          <button
-            onClick={() => setMobileMenuOpen(false)}
-            className="lg:hidden p-1 text-[#174A83] hover:bg-[#174A83]/10 rounded cursor-pointer"
-            aria-label="Закрыть меню"
-          >
-            <X className="w-5 h-5" />
-          </button>
-        </div>
-
-        <nav className="flex-1 overflow-y-auto p-3 space-y-4">
-          <div className="space-y-1">
-            <div className="px-2 pb-1 font-mono text-[10px] uppercase tracking-wider text-[#252525]/55">
-              Открытый доступ
-            </div>
-            {PUBLIC_NAV.map((item) => {
-              const Icon = item.icon;
-              const active = activeTab === item.id;
-              return (
-                <button
-                  key={item.id}
-                  onClick={() => handleNavigate(item.id)}
-                  className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded text-left text-sm transition-colors cursor-pointer whitespace-nowrap ${
-                    active ? 'bg-[#174A83] text-[#F4EBD8] font-medium' : 'text-[#252525] hover:bg-[#174A83]/10'
-                  }`}
-                >
-                  <span className="flex items-center gap-2.5 min-w-0">
-                    <Icon className="w-4 h-4 shrink-0" />
-                    <span className="truncate font-notes">{item.label}</span>
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-
-          <div className="space-y-1 pt-3 border-t border-[#174A83]/20">
-            <div className="px-2 pb-1 font-mono text-[10px] uppercase tracking-wider text-[#252525]/55">
-              Кабинет (опционально)
-            </div>
-            {CABINET_NAV.map((item) => {
-              const Icon = item.icon;
-              const active = activeTab === item.id;
-              return (
-                <button
-                  key={item.id}
-                  onClick={() => handleNavigate(item.id)}
-                  className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded text-left text-sm transition-colors cursor-pointer whitespace-nowrap ${
-                    active ? 'bg-[#174A83] text-[#F4EBD8] font-medium' : 'text-[#252525] hover:bg-[#174A83]/10'
-                  }`}
-                >
-                  <span className="flex items-center gap-2.5 min-w-0">
-                    <Icon className="w-4 h-4 shrink-0" />
-                    <span className="truncate font-notes">{item.label}</span>
-                  </span>
-                  {item.phase && (
-                    <span className={`font-mono text-[10px] shrink-0 ${active ? 'text-[#F4EBD8]/80' : 'text-[#174A83]/70'}`}>
-                      {item.phase}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
-
-          <div className="space-y-1 pt-3 border-t border-[#174A83]/20">
-            <div className="px-2 pb-1 font-mono text-[10px] uppercase tracking-wider text-[#252525]/55">
-              Будущие фазы
-            </div>
-            {PLANNED_NAV.map((item) => {
-              const Icon = item.icon;
-              const active = activeTab === item.id;
-              return (
-                <button
-                  key={item.id}
-                  onClick={() => handleNavigate(item.id)}
-                  className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded text-left text-sm transition-colors cursor-pointer whitespace-nowrap ${
-                    active ? 'bg-[#174A83] text-[#F4EBD8] font-medium' : 'text-[#252525]/70 hover:bg-[#174A83]/10'
-                  }`}
-                >
-                  <span className="flex items-center gap-2.5 min-w-0">
-                    <Icon className="w-4 h-4 shrink-0" />
-                    <span className="truncate font-notes">{item.label}</span>
-                  </span>
-                  {item.phase && (
-                    <span className={`font-mono text-[10px] shrink-0 ${active ? 'text-[#F4EBD8]/80' : 'text-[#C34438]/80'}`}>
-                      {item.phase}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
-        </nav>
-
-        <div className="p-3 border-t border-[#174A83]/25 font-mono text-[11px] space-y-1 shrink-0">
-          <div className="text-[#174A83] font-semibold truncate">{displayName}</div>
-          <div className="flex items-center justify-between text-[#252525]/65">
-            <span>{user ? `Google · ${userRole}` : tgUser ? 'Telegram' : 'Гость'}</span>
-            <span>{country?.countryCode || '—'}</span>
-          </div>
-        </div>
-      </aside>
-
-      {/* Main workspace */}
-      <div className="flex-1 min-w-0 flex flex-col">
-        <header className="sticky top-0 z-30 h-14 px-4 sm:px-6 bg-[#F4EBD8]/95 backdrop-blur-sm border-b border-[#174A83]/25 flex items-center justify-between gap-3 shrink-0">
-          {/* Zone 1: Mobile drawer + Breadcrumb title */}
-          <div className="flex items-center gap-2.5 min-w-0">
-            <button
-              onClick={() => setMobileMenuOpen(true)}
-              className="lg:hidden p-1.5 text-[#174A83] hover:bg-[#174A83]/10 rounded cursor-pointer shrink-0"
-              aria-label="Открыть меню"
-            >
-              <Menu className="w-5 h-5" />
-            </button>
-            <div className="flex items-baseline gap-2 min-w-0">
-              <span className="font-mono text-xs text-[#252525]/55 hidden sm:inline whitespace-nowrap">
-                NEXUS VPN /
-              </span>
-              <h1 className="font-handwriting text-2xl font-bold text-[#174A83] truncate whitespace-nowrap">
-                {activeNavMeta.label}
-              </h1>
-            </div>
-          </div>
-
-          {/* Zone 2: Global Command Palette trigger (Ctrl+K) */}
-          <button
-            onClick={() => setCmdPaletteOpen(true)}
-            className="hidden md:flex items-center justify-between gap-4 w-72 px-3 py-1.5 rounded border border-[#174A83]/30 bg-[#F8F3E9] hover:border-[#174A83] text-xs font-mono text-[#252525]/65 transition-colors cursor-pointer shrink-0"
-            title="Быстрый поиск (Ctrl+K)"
-          >
-            <span className="flex items-center gap-2 truncate">
-              <Search className="w-3.5 h-3.5 text-[#174A83] shrink-0" />
-              <span className="truncate">Поиск: серверы, 66 списков…</span>
-            </span>
-            <kbd className="px-1.5 py-0.5 text-[10px] border border-[#174A83]/25 rounded bg-[#F4EBD8] text-[#174A83] shrink-0">
-              Ctrl+K
-            </kbd>
-          </button>
-
-          {/* Zone 3: Refresh + Primary Auth CTA */}
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              onClick={() => setCmdPaletteOpen(true)}
-              className="md:hidden p-1.5 border border-[#174A83]/35 text-[#174A83] rounded hover:bg-[#174A83]/10 cursor-pointer shrink-0"
-              aria-label="Быстрый поиск"
-            >
-              <Search className="w-4 h-4" />
-            </button>
-
-            <button
-              onClick={() => void (user ? loadCabinetData() : loadPublicOverview())}
-              disabled={loadingData}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-mono border border-[#174A83]/40 text-[#174A83] rounded hover:bg-[#174A83]/10 disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
-              title="Обновить"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${loadingData ? 'animate-spin' : ''}`} />
-              <span className="hidden sm:inline">Обновить</span>
-            </button>
-
-            {isSignedInAny ? (
-              <button
-                onClick={handleSignOutAll}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-mono border border-[#C34438]/40 text-[#C34438] rounded hover:bg-[#C34438]/10 cursor-pointer whitespace-nowrap shrink-0"
-                title="Выйти"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Выйти</span>
-              </button>
-            ) : (
-              <button
-                onClick={() => handleNavigate('telegram')}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-mono bg-[#174A83] text-[#F4EBD8] rounded hover:bg-[#174A83]/90 cursor-pointer whitespace-nowrap shrink-0"
-              >
-                <Send className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Войти (TG / Кабинет)</span>
-              </button>
             )}
+          </nav>
+
+          {/* Compact mobile/Mini App status whisper */}
+          <div className="flex sm:hidden items-center justify-between text-[11px] font-notes text-[#252525]/65">
+            <span className="truncate">
+              Лист: <strong className="text-[#174A83]">{activeNavMeta.label}</strong>
+              {miniApp.isMiniApp ? ' · Mini App' : ''}
+            </span>
+            <span className="font-mono text-[10px] tabular-nums">
+              Онлайн: {realtime.onlineCount} · {country?.countryCode || '—'}
+            </span>
           </div>
         </header>
 
-        <main className="flex-1 p-4 pb-24 sm:p-6 sm:pb-24 lg:p-8 lg:pb-8 max-w-7xl w-full mx-auto space-y-5">
+        <main className="flex-1 space-y-5 min-w-0">
           {loadError && (
-            <div className="border border-[#C34438] bg-[#C34438]/5 p-3 rounded font-mono text-xs text-[#C34438] flex items-center justify-between gap-3">
+            <div className="border border-dashed border-[#C34438] p-3 rounded font-notes text-sm text-[#C34438] flex items-center justify-between gap-3">
               <span>{loadError}</span>
-              <button onClick={() => setLoadError(null)} className="underline cursor-pointer shrink-0">
+              <button onClick={() => setLoadError(null)} className="underline cursor-pointer shrink-0 font-notes">
                 Закрыть
               </button>
             </div>
@@ -768,6 +763,9 @@ function NexusApp() {
               onRefreshOverview={loadPublicOverview}
               onServersUpdated={setPublicServers}
               onSendWsPing={realtime.sendPing}
+              cursorsEnabled={cursorsEnabled}
+              onToggleCursors={() => setCursorsEnabled((v) => !v)}
+              onSendCursorWave={realtime.sendCursorWave}
               onOpenAiChat={() => handleNavigate('ai_chat')}
               onOpenTelegram={() => handleNavigate('telegram')}
               onOpenCabinet={() => handleNavigate('dashboard')}
@@ -814,11 +812,11 @@ function NexusApp() {
               <h2 className="font-handwriting text-3xl font-bold text-[#174A83]">
                 Вход в кабинет управления
               </h2>
-              <p className="font-notes text-sm text-[#252525]/80">
+              <p className="font-notes text-base text-[#252525]/85">
                 Главная страница, пробная подписка, чат с ИИ-агентом и Telegram доступны без входа. Для управления источниками и Firestore-базой войдите через Google.
               </p>
               {authError && (
-                <div className="border border-[#C34438] bg-[#C34438]/5 p-2.5 rounded font-mono text-xs text-[#C34438]">
+                <div className="border border-dashed border-[#C34438] p-2.5 rounded font-notes text-sm text-[#C34438]">
                   {authError}
                 </div>
               )}
@@ -826,14 +824,14 @@ function NexusApp() {
                 <button
                   onClick={handleGoogleSignIn}
                   disabled={signingIn}
-                  className="inline-flex items-center gap-2 px-5 py-2.5 bg-[#174A83] text-[#F4EBD8] font-mono text-xs rounded hover:bg-[#174A83]/90 disabled:opacity-50 cursor-pointer"
+                  className="ink-btn-primary inline-flex items-center gap-2 px-5 py-2 text-sm disabled:opacity-50 cursor-pointer"
                 >
                   {signingIn ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Globe className="w-4 h-4" />}
                   Войти через Google
                 </button>
                 <button
                   onClick={() => handleNavigate('telegram')}
-                  className="inline-flex items-center gap-2 px-5 py-2.5 border border-[#174A83] text-[#174A83] font-mono text-xs rounded hover:bg-[#174A83]/10 cursor-pointer"
+                  className="ink-btn-secondary inline-flex items-center gap-2 px-5 py-2 text-sm cursor-pointer"
                 >
                   <Send className="w-4 h-4" />
                   Войти через Telegram
@@ -860,6 +858,7 @@ function NexusApp() {
               onRefresh={() => void loadCabinetData()}
               onNavigate={handleNavigate}
               onSchedulerAction={handleSchedulerAction}
+              onWorkerPoolAction={handleWorkerPoolAction}
             />
           )}
 
@@ -954,12 +953,66 @@ function NexusApp() {
         }}
       />
 
-      {/* Sticky Mobile / Telegram Mini App Bottom Navigation Bar */}
+      {/* Inline notebook sheet switcher popup for mobile / Telegram Mini App */}
+      {mobileMenuOpen && (
+        <div
+          className="lg:hidden fixed inset-0 z-50 flex flex-col justify-end"
+          onClick={() => setMobileMenuOpen(false)}
+        >
+          <div className="mx-3 mb-16 notebook-card p-4 space-y-3 bg-[#F4EBD8]/92 backdrop-blur-[2px]" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between border-b border-dashed border-[#174A83]/35 pb-2">
+              <span className="font-handwriting text-2xl font-bold text-[#174A83]">Оглавление тетради</span>
+              <button
+                onClick={() => setMobileMenuOpen(false)}
+                className="p-1 text-[#174A83] cursor-pointer"
+                aria-label="Закрыть оглавление"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              {[...PUBLIC_NAV, ...CABINET_NAV, ...PLANNED_NAV].map((item) => {
+                const Icon = item.icon;
+                const active = activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    onClick={() => {
+                      miniApp.haptic('light');
+                      handleNavigate(item.id);
+                    }}
+                    className={`flex items-center gap-2 px-2.5 py-2 rounded text-left text-sm font-notes cursor-pointer border ${
+                      active
+                        ? 'border-[#174A83] text-[#174A83] font-semibold pen-underline'
+                        : 'border-dashed border-[#174A83]/30 text-[#252525]/85 hover:border-[#174A83]'
+                    }`}
+                  >
+                    <Icon className="w-4 h-4 shrink-0" />
+                    <span className="truncate">{item.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+            <div className="flex items-center justify-between pt-2 border-t border-dotted border-[#174A83]/30 text-xs font-notes text-[#174A83]">
+              <button
+                onClick={() => setCursorsEnabled((v) => !v)}
+                className="inline-flex items-center gap-1 underline cursor-pointer"
+              >
+                <MousePointer2 className="w-3.5 h-3.5" />
+                {cursorsEnabled ? 'Скрыть курсоры' : 'Показать курсоры'}
+              </button>
+              <span className="truncate">{displayName}</span>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Sticky Mobile / Telegram Mini App Bottom Thumb Bar (transparent over paper) */}
       <nav
         aria-label="Быстрая навигация Mini App"
-        className="lg:hidden fixed bottom-0 inset-x-0 z-40 pb-safe-bottom bg-[#F4EBD8]/95 backdrop-blur-sm border-t border-[#174A83]/25"
+        className="lg:hidden fixed bottom-0 inset-x-0 z-40 pb-safe-bottom bg-[#F4EBD8]/78 backdrop-blur-[3px] border-t border-dashed border-[#174A83]/40"
       >
-        <div className="grid grid-cols-5 h-14 font-mono text-[10px]">
+        <div className="grid grid-cols-5 h-14 font-notes text-[12px]">
           {(
             [
               { id: 'home', label: 'Главная', icon: Home },
@@ -979,7 +1032,7 @@ function NexusApp() {
                 }}
                 className={`flex flex-col items-center justify-center gap-0.5 px-1 transition-colors cursor-pointer whitespace-nowrap ${
                   active
-                    ? 'text-[#174A83] font-semibold bg-[#174A83]/10'
+                    ? 'text-[#174A83] font-semibold pen-underline'
                     : 'text-[#252525]/70 hover:text-[#174A83]'
                 }`}
               >
@@ -991,12 +1044,14 @@ function NexusApp() {
           <button
             onClick={() => {
               miniApp.haptic('light');
-              setMobileMenuOpen(true);
+              setMobileMenuOpen((v) => !v);
             }}
-            className="flex flex-col items-center justify-center gap-0.5 px-1 text-[#252525]/70 hover:text-[#174A83] transition-colors cursor-pointer whitespace-nowrap"
+            className={`flex flex-col items-center justify-center gap-0.5 px-1 transition-colors cursor-pointer whitespace-nowrap ${
+              mobileMenuOpen ? 'text-[#174A83] font-semibold' : 'text-[#252525]/70 hover:text-[#174A83]'
+            }`}
           >
-            <Menu className="w-4 h-4 shrink-0" />
-            <span>Меню</span>
+            <BookOpen className="w-4 h-4 shrink-0" />
+            <span>Листы</span>
           </button>
         </div>
       </nav>

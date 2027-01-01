@@ -1,20 +1,20 @@
 import crypto from 'crypto';
 import dotenv from 'dotenv';
-import express, { Request, Response } from 'express';
+import express, { type Request, type Response } from 'express';
 import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import QRCode from 'qrcode';
 import { fileURLToPath } from 'url';
 import { z } from 'zod';
-import { ALL_REAL_SOURCES, GLOBAL_GITHUB_SOURCES, RUSSIA_WHITELIST_SOURCES } from './src/data/realSourcesCatalog.js';
-import { AgentOrchestrator } from './src/server/agents.js';
-import { createRateLimiter, requireAdmin, requireAuth } from './src/server/auth.js';
-import { formatSubscriptionOutput } from './src/server/exporters.js';
-import { parseRawSubscriptionContent } from './src/server/parsers.js';
-import { probeNode, updateNodeWithProbe } from './src/server/probers.js';
-import { detectClientCountryFromHeaders, realtimeHub } from './src/server/realtime.js';
-import { storage } from './src/server/storage.js';
+import { ALL_REAL_SOURCES, GLOBAL_GITHUB_SOURCES, RUSSIA_WHITELIST_SOURCES } from './src/data/realSourcesCatalog.ts';
+import { AgentOrchestrator } from './src/server/agents.ts';
+import { createRateLimiter, requireAdmin, requireAuth } from './src/server/auth.ts';
+import { formatSubscriptionOutput } from './src/server/exporters.ts';
+import { parseRawSubscriptionContent } from './src/server/parsers.ts';
+import { probeNode, runSimulatedBandwidthProbe, updateNodeWithProbe } from './src/server/probers.ts';
+import { detectClientCountryFromHeaders, realtimeHub } from './src/server/realtime.ts';
+import { storage } from './src/server/storage.ts';
 import {
   botManager,
   callTelegramApi,
@@ -24,17 +24,20 @@ import {
   sendTelegramMessage,
   verifyTelegramLoginPayload,
   verifyTelegramWebAppInitData,
-} from './src/server/telegram.js';
+} from './src/server/telegram.ts';
 import {
+  buildTrialPreviewResponse,
   buildTrialSubscriptionPayload,
   generateQrDataUrl,
   getBaseUrlFromRequest,
   getCurrentTrialInfo,
   isRuWhitelistNode,
-  isValidTrialToken,
-} from './src/server/trial.js';
-import { backgroundScheduler } from './src/server/scheduler.js';
-import type { QuarantineItem, Source, SourceRun, VpnNode } from './src/types/index.js';
+  validateTrialToken,
+} from './src/server/trial.ts';
+import { backgroundScheduler } from './src/server/scheduler.ts';
+import { workerPool } from './src/server/workerPool.ts';
+import { executeMiniBrowserProbe } from './src/server/miniBrowserProber.ts';
+import type { QuarantineItem, Source, SourceRun, VpnNode } from './src/types/index.ts';
 
 dotenv.config();
 
@@ -88,6 +91,37 @@ const ProbeNodeSchema = z.object({
   port: z.number().int().min(1).max(65535),
   protocol: z.enum(['vless', 'vmess', 'trojan', 'shadowsocks', 'socks5', 'http', 'wireguard', 'hysteria2']),
   id: z.string().min(1).max(128).optional(),
+});
+
+const BandwidthProbeSchema = z.object({
+  nodeId: z.string().min(1).max(128),
+  profile: z.enum(['burst', 'sustained', 'stress']).optional(),
+  streams: z.number().int().min(1).max(16).optional(),
+});
+
+const MiniBrowserSchema = z.object({
+  url: z.string().url().max(2048),
+  userAgentPreset: z
+    .enum([
+      'nexus',
+      'clash',
+      'shadowrocket',
+      'singbox',
+      'v2rayn',
+      'chrome_android',
+      'safari_ios',
+      'telegram_bot',
+      'curl',
+    ])
+    .optional(),
+  customUserAgent: z.string().max(300).optional(),
+  customHeaders: z.record(z.string(), z.string()).optional(),
+});
+
+const WorkerPoolActionSchema = z.object({
+  action: z.enum(['concurrency', 'governor', 'pause', 'resume', 'drain']),
+  limit: z.number().int().min(1).max(8).optional(),
+  mode: z.enum(['balanced', 'turbo', 'power_save']).optional(),
 });
 
 const AskAiSchema = z.object({
@@ -159,9 +193,11 @@ function serializePublicServers(maxCount: number = 60) {
       geoConfidence: n.geoConfidence,
       probeStatus: n.probeStatus,
       latencyMs: n.latencyMs,
+      latencyHistory: n.latencyHistory || [],
       lastChecked: n.lastChecked,
       isRuPool: isRuWhitelistNode(n),
       sourcesCount: n.sourceIds?.length || 1,
+      speedMetrics: n.speedMetrics,
     }));
 }
 
@@ -244,7 +280,26 @@ app.get('/api/public/qr', subLimiter, async (req: Request, res: Response) => {
   }
 });
 
-// Public live batch probe of up to 5 nodes (SSRF-guarded)
+// Public trial subscription preview & header diagnostics endpoint
+app.get('/api/public/trial/preview', subLimiter, async (req: Request, res: Response) => {
+  try {
+    const baseUrl = getBaseUrlFromRequest(req.get('host'), req.protocol);
+    const preview = await buildTrialPreviewResponse(baseUrl, String(req.get('user-agent') || ''), {
+      format: String(req.query.format || 'auto'),
+      pool: String(req.query.pool || 'smart_ru'),
+      proto: String(req.query.proto || 'all'),
+      client: String(req.query.client || 'auto'),
+      limit: Number(req.query.limit) || 30,
+      name: String(req.query.name || ''),
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(preview);
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Failed to build subscription preview.' });
+  }
+});
+
+// Public live batch probe of up to 8 nodes in parallel (SSRF-guarded)
 app.post('/api/public/probe-sample', expensiveLimiter, async (_req: Request, res: Response) => {
   try {
     const candidates = Array.from(storage.nodes.values())
@@ -253,7 +308,7 @@ app.post('/api/public/probe-sample', expensiveLimiter, async (_req: Request, res
         if (a.probeStatus !== 'untested' && b.probeStatus === 'untested') return 1;
         return (a.lastChecked || '').localeCompare(b.lastChecked || '');
       })
-      .slice(0, 5);
+      .slice(0, 8);
 
     if (candidates.length === 0) {
       res.json({ probed: 0, servers: [] });
@@ -263,21 +318,36 @@ app.post('/api/public/probe-sample', expensiveLimiter, async (_req: Request, res
     realtimeHub.pushAgentEntry({
       kind: 'action',
       agent: 'PROBE',
-      title: `Публичная проверка ${candidates.length} узлов`,
+      title: `Параллельная проверка ${candidates.length} узлов (${workerPool.getLimit()} потоков)`,
       message: 'Выполняю DNS-резолвинг (с фильтром приватных подсетей), TCP connect и TLS handshake…',
     });
 
     let tlsOk = 0;
     let tcpOk = 0;
     let offCount = 0;
-    for (const node of candidates) {
-      const pr = await probeNode(node);
-      const updated = updateNodeWithProbe(node, pr);
-      storage.nodes.set(updated.id, updated);
-      if (updated.probeStatus === 'handshake_ok') tlsOk++;
-      else if (updated.probeStatus === 'reachable') tcpOk++;
-      else if (updated.probeStatus === 'offline') offCount++;
+
+    const settled = await workerPool.mapConcurrent(
+      candidates,
+      async (node) => {
+        const pr = await probeNode(node);
+        const updated = updateNodeWithProbe(node, pr);
+        storage.nodes.set(updated.id, updated);
+        return updated;
+      },
+      {
+        priority: 'high',
+        labelPrefix: 'public-probe',
+        getHostKey: (n) => n.hostname,
+      }
+    );
+
+    for (const r of settled) {
+      if (!r.ok) continue;
+      if (r.value.probeStatus === 'handshake_ok' || r.value.probeStatus === 'tunnel_ok') tlsOk++;
+      else if (r.value.probeStatus === 'reachable') tcpOk++;
+      else if (r.value.probeStatus === 'offline') offCount++;
     }
+    storage.markPoolMutated();
 
     realtimeHub.pushAgentEntry({
       kind: 'result',
@@ -296,10 +366,151 @@ app.post('/api/public/probe-sample', expensiveLimiter, async (_req: Request, res
   }
 });
 
-// Public rotating 30-min trial subscription delivery endpoint (supports format, proto, pool, client, limit)
-app.get('/sub/trial/:token', subLimiter, (req: Request, res: Response) => {
+// Public Bandwidth Probe (simulated throughput curve calibrated on real TCP/TLS RTT)
+app.post('/api/public/bandwidth-probe', expensiveLimiter, async (req: Request, res: Response) => {
+  const parsed = BandwidthProbeSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid bandwidth probe parameters.', issues: parsed.error.issues });
+    return;
+  }
+
+  const node = storage.nodes.get(parsed.data.nodeId);
+  if (!node) {
+    res.status(404).json({ error: 'Выбранный узел не найден в текущем пуле.' });
+    return;
+  }
+
+  try {
+    realtimeHub.pushAgentEntry({
+      kind: 'action',
+      agent: 'PROBE',
+      title: `Bandwidth Probe: ${node.hostname}:${node.port}`,
+      message: `Замер базового TCP/TLS RTT и имитация нагрузки (${parsed.data.streams || 4} пот., ${parsed.data.profile || 'sustained'})…`,
+    });
+
+    const { updatedNode, result } = await runSimulatedBandwidthProbe(node, {
+      profile: parsed.data.profile,
+      streams: parsed.data.streams,
+    });
+    storage.nodes.set(updatedNode.id, updatedNode);
+    storage.markPoolMutated();
+
+    realtimeHub.pushAgentEntry({
+      kind: 'result',
+      agent: 'PROBE',
+      title: `Bandwidth Probe завершён: ${node.hostname}:${node.port}`,
+      message:
+        result.probeStatus === 'offline'
+          ? 'Узел недоступен (Offline) — пропускная способность 0 Мбит/с.'
+          : `Пик ${result.peakDownloadMbps} Мбит/с · сред. ${result.avgDownloadMbps} Мбит/с · база RTT ${result.baseLatencyMs} ms (имитация).`,
+    });
+
+    res.json(result);
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Bandwidth probe failed.' });
+  }
+});
+
+// ==========================================
+// WORKER POOL & MINI-BROWSER PROBER ENDPOINTS
+// ==========================================
+
+// Public Worker Pool Telemetry & Queue Status
+app.get('/api/public/worker-pool/telemetry', (_req: Request, res: Response) => {
+  res.json({
+    status: workerPool.getStatus(),
+    scheduler: backgroundScheduler.getStatus(),
+    timestamp: new Date().toISOString(),
+  });
+});
+
+// Interactive Worker Pool Governor Controls
+app.post('/api/public/worker-pool/action', expensiveLimiter, (req: Request, res: Response) => {
+  const parsed = WorkerPoolActionSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: 'Неверные параметры управления пулом потоков.',
+      issues: parsed.error.issues,
+    });
+    return;
+  }
+  const { action, limit, mode } = parsed.data;
+  let status = workerPool.getStatus();
+
+  if (action === 'concurrency' && typeof limit === 'number') {
+    status = workerPool.setLimit(limit);
+    realtimeHub.pushAgentEntry({
+      kind: 'action',
+      agent: 'SCHEDULER',
+      title: `Параллельность пула: ${limit} потоков`,
+      message: `Пользователь установил лимит параллельности пула на ${limit} задач.`,
+    });
+  } else if (action === 'governor' && mode) {
+    status = workerPool.setGovernorMode(mode);
+    realtimeHub.pushAgentEntry({
+      kind: 'action',
+      agent: 'SCHEDULER',
+      title: `Режим гувернёра: ${mode.toUpperCase()}`,
+      message:
+        mode === 'turbo'
+          ? 'Турбо-режим: 8 параллельных потоков, максимальная скорость пробива.'
+          : mode === 'power_save'
+          ? 'Энергосбережение: 2 потока, снижение сетевой нагрузки.'
+          : 'Сбалансированный режим: 6 потоков, оптимальная стабильность.',
+    });
+  } else if (action === 'pause') {
+    status = workerPool.pauseBackground();
+    realtimeHub.pushAgentEntry({
+      kind: 'action',
+      agent: 'SCHEDULER',
+      title: 'Фоновые задачи приостановлены',
+      message: 'Фоновая очередь задач поставлена на паузу.',
+    });
+  } else if (action === 'resume') {
+    status = workerPool.resumeBackground();
+    realtimeHub.pushAgentEntry({
+      kind: 'action',
+      agent: 'SCHEDULER',
+      title: 'Фоновые задачи возобновлены',
+      message: 'Фоновая очередь задач снова активна.',
+    });
+  } else if (action === 'drain') {
+    const drainRes = workerPool.drainBackgroundQueue();
+    status = drainRes.status;
+    realtimeHub.pushAgentEntry({
+      kind: 'action',
+      agent: 'SCHEDULER',
+      title: `Сброс очереди (удалено ${drainRes.dropped})`,
+      message: 'Все накопленные фоновые задачи удалены из очереди.',
+    });
+  }
+
+  res.json({ success: true, status });
+});
+
+// Public Mini-Browser Prober endpoint with SSRF guard and waterfall latency timing
+app.post('/api/public/mini-browser/probe', expensiveLimiter, async (req: Request, res: Response) => {
+  const parsed = MiniBrowserSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: 'Некорректный URL или параметры проверки.',
+      issues: parsed.error.issues,
+    });
+    return;
+  }
+
+  try {
+    const result = await executeMiniBrowserProbe(parsed.data);
+    res.json(result);
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Ошибка проверки в мини-браузере.' });
+  }
+});
+
+function handleTrialSubscriptionRequest(req: Request, res: Response, isHead: boolean) {
   const token = String(req.params.token || '');
-  if (!isValidTrialToken(token)) {
+  const validation = validateTrialToken(token);
+  if (!validation.valid) {
     res.status(403).send('Trial subscription token expired or invalid. Refresh the home page to get the active 30-minute link.');
     return;
   }
@@ -308,14 +519,46 @@ app.get('/sub/trial/:token', subLimiter, (req: Request, res: Response) => {
   const pool = String(req.query.pool || '');
   const client = String(req.query.client || '');
   const limit = Number(req.query.limit) || undefined;
+  const name = String(req.query.name || '');
   const ua = String(req.get('user-agent') || '');
 
-  const result = buildTrialSubscriptionPayload(format, ua, { proto, pool, client, limit });
-  res.setHeader('Cache-Control', 'no-store');
-  res.setHeader('Profile-Update-Interval', '0.5');
-  res.setHeader('X-Nexus-Trial-Nodes', String(result.nodeCount));
+  const result = buildTrialSubscriptionPayload(format, ua, {
+    proto,
+    pool,
+    client,
+    limit,
+    name,
+    bucket: validation.bucket,
+  });
+
+  for (const [k, v] of Object.entries(result.headers)) {
+    res.setHeader(k, v);
+  }
+  res.setHeader('ETag', result.etag);
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('X-Nexus-Rotation-State', validation.rotationState);
+  res.setHeader('X-Nexus-Cache', result.cacheHit ? 'HIT' : 'MISS');
   res.setHeader('Content-Type', result.contentType);
+
+  const ifNoneMatch = String(req.get('if-none-match') || '').trim();
+  if (ifNoneMatch && ifNoneMatch === result.etag) {
+    res.status(304).end();
+    return;
+  }
+
+  if (isHead) {
+    res.status(200).end();
+    return;
+  }
   res.send(result.data);
+}
+
+// Public rotating 30-min trial subscription delivery endpoint (GET & HEAD, ETag/304, smart_ru default, 5m grace)
+app.head('/sub/trial/:token', subLimiter, (req: Request, res: Response) => {
+  handleTrialSubscriptionRequest(req, res, true);
+});
+app.get('/sub/trial/:token', subLimiter, (req: Request, res: Response) => {
+  handleTrialSubscriptionRequest(req, res, false);
 });
 
 // Public streaming Gemini AI agent chat (tool-calling, multi-turn session, rate-limited)
@@ -666,23 +909,44 @@ app.post('/api/sources/collect-batch', requireAdmin, expensiveLimiter, async (re
   const collectedNodes: VpnNode[] = [];
   const qItems: QuarantineItem[] = [];
 
-  for (const entry of slice) {
-    const result = await AgentOrchestrator.ingestFromUrl(
-      { id: entry.id, name: entry.name, url: entry.url },
-      1024 * 1024
-    );
-    const live = storage.sources.get(entry.id);
-    if (live) {
-      live.lastCheckedAt = result.run.timestamp;
-      live.status = result.run.status === 'error' ? 'error' : 'active';
-      live.totalNodes = result.run.importedCount;
-      live.quarantinedNodes = result.run.quarantinedCount;
-      live.duplicateNodes = result.run.duplicateCount;
-      live.lastError = result.run.errorMessage;
+  const settled = await workerPool.mapConcurrent(
+    slice,
+    async (entry) => {
+      const result = await AgentOrchestrator.ingestFromUrl(
+        { id: entry.id, name: entry.name, url: entry.url },
+        1024 * 1024
+      );
+      const live = storage.sources.get(entry.id);
+      if (live) {
+        live.lastCheckedAt = result.run.timestamp;
+        live.status = result.run.status === 'error' ? 'error' : 'active';
+        if (result.run.detectedFormat !== 'http-304-cached') {
+          live.totalNodes = result.run.importedCount;
+          live.quarantinedNodes = result.run.quarantinedCount;
+          live.duplicateNodes = result.run.duplicateCount;
+        }
+        live.lastError = result.run.errorMessage;
+      }
+      return result;
+    },
+    {
+      priority: 'high',
+      labelPrefix: 'batch-collect',
+      getHostKey: (e) => {
+        try {
+          return new URL(e.url).hostname;
+        } catch {
+          return e.id;
+        }
+      },
     }
-    runs.push(result.run);
-    collectedNodes.push(...result.nodes.slice(0, 60).map((n) => storage.stripNodeSecrets(n)));
-    qItems.push(...result.quarantineItems.slice(0, 15));
+  );
+
+  for (const item of settled) {
+    if (!item.ok) continue;
+    runs.push(item.value.run);
+    collectedNodes.push(...item.value.nodes.slice(0, 60).map((n) => storage.stripNodeSecrets(n)));
+    qItems.push(...item.value.quarantineItems.slice(0, 15));
   }
 
   storage.logAudit(
@@ -796,36 +1060,49 @@ app.post('/api/nodes/check', requireAdmin, expensiveLimiter, async (req: Request
     return;
   }
 
-  const tempNode: VpnNode = {
-    id: parsed.data.id || `probe_${Date.now()}`,
-    sourceId: 'probe',
-    protocol: parsed.data.protocol,
-    hostname: parsed.data.hostname,
-    port: parsed.data.port,
-    country: 'Unknown',
-    countryCode: 'UNK',
-    configurationHash: 'probe',
-    validationStatus: 'valid',
-    probeStatus: 'untested',
-    latencyMs: 0,
-    stabilityScore: 0,
-    overallScore: 0,
-    compatibility: { clash: false, singBox: false, v2ray: false, shadowrocket: false, hiddify: false, nekobox: false },
-    firstSeen: new Date().toISOString(),
-    lastSeen: new Date().toISOString(),
-    lastChecked: new Date().toISOString(),
-  };
+  const existingNode = parsed.data.id ? storage.nodes.get(parsed.data.id) : undefined;
+  const targetNode: VpnNode = existingNode
+    ? { ...existingNode, hostname: parsed.data.hostname, port: parsed.data.port, protocol: parsed.data.protocol }
+    : {
+        id: parsed.data.id || `probe_${Date.now()}`,
+        sourceId: 'probe',
+        protocol: parsed.data.protocol,
+        hostname: parsed.data.hostname,
+        port: parsed.data.port,
+        country: 'Unknown',
+        countryCode: 'UNK',
+        configurationHash: 'probe',
+        validationStatus: 'valid',
+        probeStatus: 'untested',
+        latencyMs: 0,
+        latencyHistory: [],
+        stabilityScore: 0,
+        overallScore: 0,
+        compatibility: { clash: false, singBox: false, v2ray: false, shadowrocket: false, hiddify: false, nekobox: false },
+        firstSeen: new Date().toISOString(),
+        lastSeen: new Date().toISOString(),
+        lastChecked: new Date().toISOString(),
+      };
 
   try {
-    const probeResult = await probeNode(tempNode);
-    const updated = updateNodeWithProbe(tempNode, probeResult);
+    const probeResult = await probeNode(targetNode);
+    const updated = updateNodeWithProbe(targetNode, probeResult);
+    if (existingNode) {
+      storage.nodes.set(existingNode.id, updated);
+    }
     storage.emitEvent({
       type: 'node',
       severity: probeResult.status === 'offline' ? 'warning' : 'info',
-      message: `Probe ${tempNode.hostname}:${tempNode.port} -> ${probeResult.status}${probeResult.latencyMs ? ` (${probeResult.latencyMs}ms)` : ''}`,
+      message: `Probe ${targetNode.hostname}:${targetNode.port} -> ${probeResult.status}${probeResult.latencyMs ? ` (${probeResult.latencyMs}ms)` : ''}`,
       details: probeResult.probeNote,
     });
-    res.json({ probeResult, updatedStatus: updated.probeStatus, latencyMs: updated.latencyMs, probeNote: updated.probeNote });
+    res.json({
+      probeResult,
+      updatedStatus: updated.probeStatus,
+      latencyMs: updated.latencyMs,
+      latencyHistory: updated.latencyHistory || [],
+      probeNote: updated.probeNote,
+    });
   } catch (err: any) {
     res.status(500).json({ error: err?.message || 'Probe failed.' });
   }
@@ -867,6 +1144,43 @@ app.post('/api/scheduler/stop', requireAdmin, (_req: Request, res: Response) => 
 app.post('/api/scheduler/run-now', requireAdmin, expensiveLimiter, async (req: Request, res: Response) => {
   const status = await backgroundScheduler.runOnce('manual');
   storage.logAudit(req.user!.email, 'SCHEDULER_RUN_NOW', 'background_scheduler', status.lastSummary || undefined, req.user!.uid);
+  res.json(status);
+});
+
+app.post('/api/scheduler/pause-queue', requireAdmin, (req: Request, res: Response) => {
+  workerPool.pauseBackground();
+  const status = backgroundScheduler.getStatus();
+  storage.logAudit(req.user!.email, 'QUEUE_PAUSE', 'worker_pool', undefined, req.user!.uid);
+  res.json(status);
+});
+
+app.post('/api/scheduler/resume-queue', requireAdmin, (req: Request, res: Response) => {
+  workerPool.resumeBackground();
+  const status = backgroundScheduler.getStatus();
+  storage.logAudit(req.user!.email, 'QUEUE_RESUME', 'worker_pool', undefined, req.user!.uid);
+  res.json(status);
+});
+
+app.post('/api/scheduler/drain-queue', requireAdmin, (req: Request, res: Response) => {
+  const { dropped } = workerPool.drainBackgroundQueue();
+  const status = backgroundScheduler.getStatus();
+  storage.logAudit(req.user!.email, 'QUEUE_DRAIN', 'worker_pool', `dropped=${dropped}`, req.user!.uid);
+  res.json({ dropped, status });
+});
+
+const ConcurrencySchema = z.object({
+  limit: z.number().int().min(1).max(8),
+});
+
+app.post('/api/scheduler/concurrency', requireAdmin, (req: Request, res: Response) => {
+  const parsed = ConcurrencySchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Concurrency limit must be an integer between 1 and 8.' });
+    return;
+  }
+  workerPool.setLimit(parsed.data.limit);
+  const status = backgroundScheduler.getStatus();
+  storage.logAudit(req.user!.email, 'QUEUE_CONCURRENCY', 'worker_pool', `limit=${parsed.data.limit}`, req.user!.uid);
   res.json(status);
 });
 
@@ -1008,7 +1322,7 @@ async function startServer() {
   process.once('SIGTERM', shutdown);
   process.once('SIGINT', shutdown);
 
-  // Safe non-blocking initial collection of 4 compact verified GitHub lists (real data only)
+  // Safe non-blocking initial parallel collection of 4 compact verified GitHub lists (real data only)
   setTimeout(async () => {
     const initialIds = ['cat_ru_01', 'cat_ru_05', 'cat_ru_13', 'cat_gl_01'];
     const targets = ALL_REAL_SOURCES.filter((s) => initialIds.includes(s.id));
@@ -1016,10 +1330,11 @@ async function startServer() {
       kind: 'thought',
       agent: 'COLLECTOR',
       title: `Подготовка пула из ${ALL_REAL_SOURCES.length} реальных источников GitHub`,
-      message: `Загружено ${GLOBAL_GITHUB_SOURCES.length} глобальных и ${RUSSIA_WHITELIST_SOURCES.length} RU/whitelist списков. Выполняю первичный сбор 4 компактных фидов…`,
+      message: `Загружено ${GLOBAL_GITHUB_SOURCES.length} глобальных и ${RUSSIA_WHITELIST_SOURCES.length} RU/whitelist списков. Выполняю параллельный первичный сбор 4 компактных фидов…`,
     });
-    for (const entry of targets) {
-      try {
+    await workerPool.mapConcurrent(
+      targets,
+      async (entry) => {
         const result = await AgentOrchestrator.ingestFromUrl(
           { id: entry.id, name: entry.name, url: entry.url },
           512 * 1024
@@ -1028,15 +1343,27 @@ async function startServer() {
         if (live) {
           live.lastCheckedAt = result.run.timestamp;
           live.status = result.run.status === 'error' ? 'error' : 'active';
-          live.totalNodes = result.run.importedCount;
-          live.quarantinedNodes = result.run.quarantinedCount;
-          live.duplicateNodes = result.run.duplicateCount;
+          if (result.run.detectedFormat !== 'http-304-cached') {
+            live.totalNodes = result.run.importedCount;
+            live.quarantinedNodes = result.run.quarantinedCount;
+            live.duplicateNodes = result.run.duplicateCount;
+          }
           live.lastError = result.run.errorMessage;
         }
-      } catch (err) {
-        console.warn('Initial warm-up fetch skipped for', entry.id, err);
+        return result;
+      },
+      {
+        priority: 'background',
+        labelPrefix: 'warmup-feed',
+        getHostKey: (e) => {
+          try {
+            return new URL(e.url).hostname;
+          } catch {
+            return e.id;
+          }
+        },
       }
-    }
+    );
   }, 1500);
 }
 
