@@ -19,15 +19,34 @@ export default defineConfig(() => {
           if (error) {
             return;
           }
-          const distDir = path.resolve(__dirname, 'dist');
-          const srcAssets = path.resolve(__dirname, 'src/assets');
+          const distDir = path.resolve(import.meta.dirname, 'dist');
+          const srcAssets = path.resolve(import.meta.dirname, 'src/assets');
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
           }
+          // Prune old hashed assets (> 2h) while keeping recent ones alive for already-open tabs
+          const assetsOutDir = path.resolve(distDir, 'assets');
+          if (fs.existsSync(assetsOutDir)) {
+            const cutoff = Date.now() - 2 * 3600_000;
+            for (const name of fs.readdirSync(assetsOutDir)) {
+              const p = path.join(assetsOutDir, name);
+              try {
+                const st = fs.statSync(p);
+                if (st.isFile() && st.mtimeMs < cutoff) {
+                  fs.unlinkSync(p);
+                }
+              } catch {
+                // ignore prune error
+              }
+            }
+          }
         },
       },
     ],
+    build: {
+      emptyOutDir: false,
+    },
     // Pre-bundle pre-installed React hook libraries at boot so lazy discovery
     // with HMR disabled cannot split React across mismatched .vite/deps hashes.
     optimizeDeps: {
@@ -36,7 +55,7 @@ export default defineConfig(() => {
     resolve: {
       dedupe: ['react', 'react-dom'],
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': path.resolve(import.meta.dirname, '.'),
       },
     },
     server: {

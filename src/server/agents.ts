@@ -5,8 +5,8 @@ import {
   RUSSIA_WHITELIST_SOURCES,
 } from '../data/realSourcesCatalog.ts';
 import type { QuarantineItem, Source, SourceRun } from '../types/index.ts';
-import { safeFetchText } from './netGuard.ts';
-import { parseRawSubscriptionContentAsync } from './parsers.ts';
+import { isBlockedHostname, safeFetchText } from './netGuard.ts';
+import { parseRawSubscriptionContent, parseRawSubscriptionContentAsync } from './parsers.ts';
 import { probeNode, updateNodeWithProbe } from './probers.ts';
 import { calculateNodeScore } from './ranking.ts';
 import { realtimeHub } from './realtime.ts';
@@ -1517,14 +1517,63 @@ Respond concisely in clear Russian or matching the user's language, like an engi
           type: 'function' as const,
           name: 'get_trial_subscription',
           description:
-            'Сформировать актуальную 30-минутную пробную подписку и код доступа под устройство, протокол и пул (по умолчанию smart_ru — приоритет РФ и TLS OK).',
+            'Сформировать актуальную ссылку подписки (постоянную /sub/live и 30-минутную /sub/trial) под страну, устройство, протокол и пул.',
           parameters: {
             type: 'object',
             properties: {
               format: { type: 'string', description: 'auto | base64 | raw | clash | sing-box' },
-              pool: { type: 'string', description: 'smart_ru (по умолчанию) | ru | tls_only | all' },
+              pool: { type: 'string', description: 'smart_country (по умолчанию) | smart_ru | ru | tls_only | all' },
+              country: { type: 'string', description: 'ISO-код страны пользователя (RU, DE, NL, FI, KZ, TR, US, ALL)' },
               proto: { type: 'string', description: 'all | vless | trojan | hysteria2 | vmess | shadowsocks' },
               client: { type: 'string', description: 'auto | v2rayng | hiddify | clash | sing-box | shadowrocket' },
+            },
+          },
+        },
+        {
+          type: 'function' as const,
+          name: 'prune_bad_nodes',
+          description:
+            'Удалить из живого пула нерабочие (offline) и слишком медленные серверы (выше порога maxLatencyMs). Мгновенно обновляет /sub/live и подписки.',
+          parameters: {
+            type: 'object',
+            properties: {
+              removeOffline: { type: 'boolean', description: 'Удалять ли offline узлы (по умолчанию true)' },
+              maxLatencyMs: { type: 'integer', description: 'Удалять проверенные узлы с задержкой выше этого порога (например 600 или 900 мс)' },
+              countryCode: { type: 'string', description: 'Ограничить очистку страной (например RU, DE) или ALL для всего пула' },
+            },
+          },
+        },
+        {
+          type: 'function' as const,
+          name: 'add_custom_node',
+          description:
+            'Добавить рабочий VPN-конфиг (vless://, vmess://, trojan://, ss://, hysteria2://) в живой пул подписок с проверкой синтаксиса и SSRF.',
+          parameters: {
+            type: 'object',
+            properties: {
+              uri: { type: 'string', description: 'Полный URI конфигурации VPN (можно несколько строк)' },
+              countryCode: { type: 'string', description: 'Необязательный 2-буквенный ISO-код страны (RU, DE, NL, US...)' },
+              label: { type: 'string', description: 'Необязательная читаемая подпись узла' },
+            },
+            required: ['uri'],
+          },
+        },
+        {
+          type: 'function' as const,
+          name: 'set_pool_policy',
+          description:
+            'Настроить политику авто-курирования живого пула: максимальный пинг, автоудаление мёртвых/медленных и приоритетные страны.',
+          parameters: {
+            type: 'object',
+            properties: {
+              maxLatencyMs: { type: 'integer', description: 'Максимально допустимый пинг в мс (100–5000)' },
+              autoPruneOffline: { type: 'boolean', description: 'Автоматически удалять offline узлы в фоне' },
+              autoPruneSlow: { type: 'boolean', description: 'Автоматически скрывать/удалять медленные узлы выше maxLatencyMs' },
+              preferredCountries: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Список ISO-кодов стран для приоритета (например ["DE","NL","FI"])',
+              },
             },
           },
         },
@@ -1584,7 +1633,7 @@ Respond concisely in clear Russian or matching the user's language, like an engi
         {
           type: 'function' as const,
           name: 'get_system_status',
-          description: 'Получить актуальную статистику узлов, проверок, онлайна и фонового планировщика.',
+          description: 'Получить актуальную статистику узлов, проверок, онлайна, политики курирования и фонового планировщика.',
           parameters: {
             type: 'object',
             properties: {},
@@ -1594,16 +1643,23 @@ Respond concisely in clear Russian or matching the user's language, like an engi
 
       const metrics = storage.getDashboardMetrics();
       const onlineCount = realtimeHub.getOnlineCount();
-      const systemInstruction = `Ты — интерактивный ИИ-инженер NEXUS VPN Intelligence (${isMiniApp ? 'внутри Telegram Mini App' : 'на веб-странице'}).
+      const systemInstruction = `Ты — интерактивный ИИ-инженер и куратор пула NEXUS VPN Intelligence (${isMiniApp ? 'внутри Telegram Mini App' : 'на веб-странице'}).
 Пользователь (${params.authorName}) пишет в свободном стиле БЕЗ команд. Твоя задача — понять намерение, ответить по-человечески на русском языке (или языке пользователя), при необходимости уточнить детали или сразу выполнить реальное действие на платформе с помощью инструментов.
 
+Ты напрямую управляешь живой подпиской /sub/live и ротируемой /sub/trial:
+- Можешь удалять нерабочие и медленные узлы (prune_bad_nodes).
+- Можешь добавлять присланные пользователем конфиги vless://, vmess://, trojan://, ss://, hysteria2:// (add_custom_node).
+- Можешь менять политику автоочистки, лимит задержки и приоритетные страны (set_pool_policy).
+- Можешь собирать свежие списки GitHub (collect_sources) и проверять пинги (probe_nodes).
+
 Правила:
-1. Если запрос ясен — СРАЗУ вызывай нужные инструменты (можно несколько за ход). Например: "сделай ключ под айфон для рф" -> get_trial_subscription(client="shadowrocket", pool="ru", format="auto"); "проверь пинги" -> probe_nodes(); "подбери сервак для игр" -> recommend_best_nodes().
-2. Если запрос расплывчатый ("не работает", "помоги настроить", "что выбрать?") — кратко объясни варианты и задай 1–2 конкретных уточняющих вопроса (устройство/приложение, нужен ли обход белых списков РФ, приоритет: скорость или стабильность).
-3. НИКОГДА не выдумывай ссылки, коды, IP, пинги или число узлов — используй только реальные данные инструментов и сводки. Если пул пуст, вызови collect_sources или предложи это сделать.
+1. Если запрос ясен — СРАЗУ вызывай нужные инструменты (можно несколько за ход). Например: "удали мертвые и медленнее 500мс" -> prune_bad_nodes(removeOffline=true, maxLatencyMs=500); "сделай подписку для Германии" -> get_trial_subscription(country="DE", pool="smart_country"); "добавь vless://..." -> add_custom_node(uri="...").
+2. Если запрос расплывчатый ("не работает", "помоги настроить", "что выбрать?") — кратко объясни варианты и задай 1–2 конкретных уточняющих вопроса (страна/приложение, приоритет: скорость или стабильность).
+3. НИКОГДА не выдумывай ссылки, коды, IP, пинги или число узлов — используй только реальные данные инструментов и сводки. Если пул пуст, вызови collect_sources.
 4. Пиши компактно, понятно и без Markdown-заголовков ###; можно аккуратные короткие списки.
 Текущий контекст: ${JSON.stringify({
         metrics,
+        curationPolicy: storage.curationPolicy,
         onlineVisitors: onlineCount,
         catalogTotal: ALL_REAL_SOURCES.length,
         clientContext: params.context,
@@ -1618,7 +1674,10 @@ Respond concisely in clear Russian or matching the user's language, like an engi
         | undefined;
 
       const TOOL_LABELS: Record<string, string> = {
-        get_trial_subscription: 'Сборка 30-мин подписки',
+        get_trial_subscription: 'Сборка ссылки подписки',
+        prune_bad_nodes: 'Удаление мёртвых/медленных узлов',
+        add_custom_node: 'Добавление конфига в пул',
+        set_pool_policy: 'Обновление политики курирования',
         probe_nodes: 'Проверка серверов (TCP/TLS)',
         collect_sources: 'Сбор списков GitHub',
         list_nodes: 'Чтение пула серверов',
@@ -1637,32 +1696,42 @@ Respond concisely in clear Russian or matching the user's language, like an engi
             const format = ['auto', 'base64', 'raw', 'clash', 'sing-box'].includes(String(args.format))
               ? String(args.format)
               : 'auto';
-            const pool = ['smart_ru', 'ru', 'tls_only', 'all'].includes(String(args.pool))
+            const pool = ['smart_country', 'smart_ru', 'ru', 'tls_only', 'all'].includes(String(args.pool))
               ? String(args.pool)
-              : 'smart_ru';
+              : 'smart_country';
+            const country = typeof args.country === 'string' && /^[A-Za-z]{2,3}$/.test(args.country.trim())
+              ? args.country.trim().toUpperCase()
+              : '';
             const proto = ['all', 'vless', 'trojan', 'hysteria2', 'vmess', 'shadowsocks'].includes(String(args.proto))
               ? String(args.proto)
               : 'all';
             const client = typeof args.client === 'string' && args.client.trim() ? String(args.client).trim() : 'auto';
 
-            params.onEvent({ type: 'progress', stage: 'Собираю 30-мин подписку по параметрам…', percent: 60 });
+            params.onEvent({ type: 'progress', stage: 'Собираю подписку по параметрам…', percent: 60 });
             const trial = await getCurrentTrialInfo(params.baseUrl);
             const qs = new URLSearchParams();
             if (format !== 'auto') qs.set('format', format);
-            if (pool !== 'smart_ru') qs.set('pool', pool);
+            if (pool !== 'smart_country') qs.set('pool', pool);
+            if (country && country !== 'ALL') qs.set('country', country);
             if (proto !== 'all') qs.set('proto', proto);
             if (client !== 'auto') qs.set('client', client);
-            const filteredUrl = qs.toString() ? `${trial.url}?${qs.toString()}` : trial.url;
+            const queryStr = qs.toString();
+            const filteredUrl = queryStr ? `${trial.url}?${queryStr}` : trial.url;
+            const liveUrl = queryStr
+              ? `${params.baseUrl.replace(/\/+$/, '')}/sub/live?${queryStr}`
+              : `${params.baseUrl.replace(/\/+$/, '')}/sub/live`;
 
-            lastTrialAction = { format, pool, proto, client, url: filteredUrl, shortCode: trial.shortCode };
+            lastTrialAction = { format, pool, proto, client, url: liveUrl, shortCode: trial.shortCode };
             params.onEvent({ type: 'ui_sync', trialAction: lastTrialAction });
             params.onEvent({ type: 'tool', name, label, status: 'done' });
 
             return {
               shortCode: trial.shortCode,
-              url: filteredUrl,
+              liveUrl,
+              trialUrl: filteredUrl,
               format,
               pool,
+              country: country || 'AUTO',
               proto,
               client,
               secondsRemaining: trial.secondsRemaining,
@@ -1670,6 +1739,123 @@ Respond concisely in clear Russian or matching the user's language, like an engi
               availableNodeCount: trial.availableNodeCount,
               verifiedNodeCount: trial.verifiedNodeCount,
             };
+          }
+
+          if (name === 'prune_bad_nodes') {
+            params.onEvent({ type: 'progress', stage: 'Чищу пул от нерабочих и медленных узлов…', percent: 55 });
+            const removeOffline = args.removeOffline !== false;
+            const maxLatencyMs =
+              typeof args.maxLatencyMs === 'number' && args.maxLatencyMs > 0
+                ? Math.min(Math.max(Math.round(args.maxLatencyMs), 50), 10000)
+                : undefined;
+            const countryCode = typeof args.countryCode === 'string' ? args.countryCode.trim().toUpperCase() : undefined;
+
+            const result = storage.pruneBadNodes({
+              removeOffline,
+              maxLatencyMs,
+              countryCode,
+              actor: `AI_AGENT(${params.authorName})`,
+            });
+
+            if (params.serializeServers) {
+              params.onEvent({ type: 'ui_sync', servers: params.serializeServers(60) });
+            }
+            realtimeHub.pushAgentEntry({
+              kind: 'result',
+              agent: 'GEMINI_AI',
+              title: `Очистка пула (${params.authorName})`,
+              message: `Удалено ${result.totalRemoved} (offline: ${result.removedOffline}, медленных: ${result.removedSlow}). Осталось: ${result.remaining}.`,
+            });
+            params.onEvent({ type: 'tool', name, label, status: 'done' });
+            return {
+              ...result,
+              policy: storage.curationPolicy,
+            };
+          }
+
+          if (name === 'add_custom_node') {
+            const rawUri = String(args.uri || '').trim();
+            if (!rawUri) {
+              params.onEvent({ type: 'tool', name, label, status: 'error' });
+              return { error: 'Передайте корректный URI конфигурации (vless://, vmess://, trojan://, ss://, hysteria2://).' };
+            }
+            params.onEvent({ type: 'progress', stage: 'Разбираю и добавляю конфигурацию в пул…', percent: 55 });
+            const parsed = parseRawSubscriptionContent(rawUri, 'ai-agent-custom');
+            const overrideCountry =
+              typeof args.countryCode === 'string' && /^[A-Za-z]{2}$/.test(args.countryCode.trim())
+                ? args.countryCode.trim().toUpperCase()
+                : undefined;
+            const overrideLabel = typeof args.label === 'string' ? args.label.trim().slice(0, 64) : undefined;
+
+            let added = 0;
+            let skipped = 0;
+            const addedHosts: string[] = [];
+
+            for (const n of parsed.nodes) {
+              if (!n.hostname || !n.port || n.port < 1 || n.port > 65535 || isBlockedHostname(n.hostname)) {
+                skipped++;
+                continue;
+              }
+              if (overrideCountry) n.countryCode = overrideCountry;
+              if (overrideLabel) n.label = overrideLabel;
+              n.sourceIds = ['ai-agent-custom'];
+              storage.nodes.set(n.id, n);
+              added++;
+              addedHosts.push(`${n.protocol}://${n.hostname}:${n.port} (${n.countryCode})`);
+            }
+
+            if (added > 0) {
+              storage.curationPolicy.addedCountTotal += added;
+              storage.curationPolicy.lastCuratedAt = new Date().toISOString();
+              storage.curationPolicy.lastCuratedSummary = `AI_AGENT(${params.authorName}): добавлено ${added} узлов`;
+              storage.markPoolMutated();
+              if (params.serializeServers) {
+                params.onEvent({ type: 'ui_sync', servers: params.serializeServers(60) });
+              }
+              realtimeHub.pushAgentEntry({
+                kind: 'result',
+                agent: 'GEMINI_AI',
+                title: `Добавлено конфигов: ${added} (${params.authorName})`,
+                message: addedHosts.slice(0, 5).join(', '),
+              });
+            }
+
+            params.onEvent({ type: 'tool', name, label, status: 'done' });
+            return {
+              added,
+              skipped,
+              quarantined: parsed.quarantined.length,
+              addedNodes: addedHosts.slice(0, 10),
+              totalNodesInPool: storage.nodes.size,
+            };
+          }
+
+          if (name === 'set_pool_policy') {
+            params.onEvent({ type: 'progress', stage: 'Обновляю политику курирования пула…', percent: 55 });
+            const p = storage.curationPolicy;
+            if (typeof args.maxLatencyMs === 'number' && Number.isFinite(args.maxLatencyMs)) {
+              p.maxLatencyMs = Math.min(Math.max(Math.round(args.maxLatencyMs), 100), 5000);
+            }
+            if (typeof args.autoPruneOffline === 'boolean') p.autoPruneOffline = args.autoPruneOffline;
+            if (typeof args.autoPruneSlow === 'boolean') p.autoPruneSlow = args.autoPruneSlow;
+            if (Array.isArray(args.preferredCountries)) {
+              p.preferredCountries = args.preferredCountries
+                .map((c: unknown) => String(c || '').trim().toUpperCase())
+                .filter((c: string) => /^[A-Z]{2}$/.test(c))
+                .slice(0, 12);
+            }
+            p.lastCuratedAt = new Date().toISOString();
+            p.lastCuratedSummary = `AI_AGENT(${params.authorName}): лимит ${p.maxLatencyMs ?? '—'}ms, автоочистка offline=${p.autoPruneOffline ? 'вкл' : 'выкл'}, slow=${p.autoPruneSlow ? 'вкл' : 'выкл'}`;
+            storage.markPoolMutated();
+
+            realtimeHub.pushAgentEntry({
+              kind: 'action',
+              agent: 'GEMINI_AI',
+              title: 'Обновлена политика курирования /sub/live',
+              message: p.lastCuratedSummary,
+            });
+            params.onEvent({ type: 'tool', name, label, status: 'done' });
+            return { policy: p };
           }
 
           if (name === 'probe_nodes') {
@@ -1881,6 +2067,7 @@ Respond concisely in clear Russian or matching the user's language, like an engi
             params.onEvent({ type: 'tool', name, label, status: 'done' });
             return {
               metrics: storage.getDashboardMetrics(),
+              curationPolicy: storage.curationPolicy,
               onlineVisitors: realtimeHub.getOnlineCount(),
               catalogTotal: ALL_REAL_SOURCES.length,
               catalogRuWhitelist: RUSSIA_WHITELIST_SOURCES.length,

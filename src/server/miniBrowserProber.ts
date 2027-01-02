@@ -226,6 +226,12 @@ export async function executeMiniBrowserProbe(
       }
     );
 
+    request.on('timeout', () => {
+      clearTimeout(reqTimeout);
+      request.destroy();
+      reject(new Error('Превышен таймаут ожидания ответа сервера (10 сек).'));
+    });
+
     request.on('error', (err) => {
       clearTimeout(reqTimeout);
       reject(err);

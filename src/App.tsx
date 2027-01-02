@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useCallback, useEffect, useState } from 'react';
-import { onAuthStateChanged, type User } from 'firebase/auth';
+import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import type { User } from 'firebase/auth';
 import {
   Activity,
   BookOpen,
@@ -30,47 +30,25 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { auth, loginWithGoogle, logoutUser, testConnection } from './lib/firebase';
-import { apiFetch } from './lib/api';
-import {
-  ensureUserRecord,
-  fetchAuditLogs,
-  fetchGlobalSettings,
-  fetchMonitoringEvents,
-  fetchNodes,
-  fetchQuarantineItems,
-  fetchSourceRuns,
-  fetchSources,
-  isVerifiedAdmin,
-} from './lib/firestoreStore';
+import { apiFetch, registerAuthTokenGetter } from './lib/api';
+import { lazyWithRetry, prefetchModule, startBackgroundPreload } from './lib/lazyPreload';
 import { useRealtime } from './hooks/useRealtime';
 import { useTelegramMiniApp } from './hooks/useTelegramMiniApp';
 import { useAgentChat } from './hooks/useAgentChat';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { LiveCursors } from './components/LiveCursors';
+import { MiniLoadProgress } from './components/MiniLoadProgress';
 import { ToastProvider, useToast } from './components/ToastContext';
-import { CommandPalette } from './components/CommandPalette';
-import { AgentChatWidget } from './components/AgentChatWidget';
-import { PublicHomeView } from './components/PublicHomeView';
-import { TelegramView } from './components/TelegramView';
-import { DashboardView } from './components/DashboardView';
-import { SourcesView } from './components/SourcesView';
-import { NodesView } from './components/NodesView';
-import {
-  AgentsView,
-  AiControlView,
-  MonitoringView,
-  NotImplementedView,
-  SettingsView,
-} from './components/SecondaryViews';
+import { RefreshAuthMenu } from './components/RefreshAuthMenu';
 import { AntennaSchematic, NotebookInkFilter } from './components/NotebookSketch';
 import type {
   Agent,
   AiNodeRecommendation,
   AuditLog,
   ChatTrialAction,
+  CurationPolicy,
   MonitoringEvent,
   PublicServerItem,
+  PublicTunnelStatus,
   QuarantineItem,
   SchedulerStatus,
   Source,
@@ -81,6 +59,47 @@ import type {
   TrialInfo,
   VpnNode,
 } from './types';
+
+import { PublicHomeView } from './components/PublicHomeView';
+
+const loadLiveCursors = () => import('./components/LiveCursors');
+const loadTelegramView = () => import('./components/TelegramView');
+const loadCommandPalette = () => import('./components/CommandPalette');
+const loadMiniBrowserModal = () => import('./components/MiniBrowserModal');
+const loadAgentChatWidget = () => import('./components/AgentChatWidget');
+const loadDashboardView = () => import('./components/DashboardView');
+const loadSourcesView = () => import('./components/SourcesView');
+const loadNodesView = () => import('./components/NodesView');
+const loadSecondaryViews = () => import('./components/SecondaryViews');
+const loadBandwidthProbe = () => import('./components/BandwidthProbePanel');
+const loadFirebaseLib = () => import('./lib/firebase');
+const loadFirestoreStore = () => import('./lib/firestoreStore');
+
+const LiveCursors = lazyWithRetry(() => loadLiveCursors().then((m) => ({ default: m.LiveCursors })));
+const TelegramView = lazyWithRetry(() => loadTelegramView().then((m) => ({ default: m.TelegramView })));
+const CommandPalette = lazyWithRetry(() => loadCommandPalette().then((m) => ({ default: m.CommandPalette })));
+const MiniBrowserModal = lazyWithRetry(() => loadMiniBrowserModal().then((m) => ({ default: m.MiniBrowserModal })));
+const AgentChatWidget = lazyWithRetry(() => loadAgentChatWidget().then((m) => ({ default: m.AgentChatWidget })));
+const DashboardView = lazyWithRetry(() => loadDashboardView().then((m) => ({ default: m.DashboardView })));
+const SourcesView = lazyWithRetry(() => loadSourcesView().then((m) => ({ default: m.SourcesView })));
+const NodesView = lazyWithRetry(() => loadNodesView().then((m) => ({ default: m.NodesView })));
+const AgentsView = lazyWithRetry(() => loadSecondaryViews().then((m) => ({ default: m.AgentsView })));
+const AiControlView = lazyWithRetry(() => loadSecondaryViews().then((m) => ({ default: m.AiControlView })));
+const MonitoringView = lazyWithRetry(() => loadSecondaryViews().then((m) => ({ default: m.MonitoringView })));
+const SettingsView = lazyWithRetry(() => loadSecondaryViews().then((m) => ({ default: m.SettingsView })));
+const NotImplementedView = lazyWithRetry(() => loadSecondaryViews().then((m) => ({ default: m.NotImplementedView })));
+
+const ADMIN_EMAIL = 'bazachecker@gmail.com';
+function isVerifiedAdminUser(u: User | null): boolean {
+  return Boolean(u && u.emailVerified && u.email?.toLowerCase() === ADMIN_EMAIL);
+}
+
+const SheetFallback: React.FC<{ label?: string }> = ({ label }) => (
+  <div className="notebook-card-dashed p-6 my-2 flex items-center justify-center gap-2 font-notes text-sm text-[#174A83]/80">
+    <RefreshCw className="w-4 h-4 animate-spin shrink-0" />
+    <span>{label || 'Открываем лист тетради…'}</span>
+  </div>
+);
 
 type TabId =
   | 'home'
@@ -134,6 +153,7 @@ interface HealthStatus {
   geminiConfigured?: boolean;
   backgroundWorkersConfigured?: boolean;
   scheduler?: SchedulerStatus;
+  tunnel?: PublicTunnelStatus;
 }
 
 interface CountryInfo {
@@ -144,6 +164,17 @@ interface CountryInfo {
 
 const TG_STORAGE_KEY = 'nexus_tg_user';
 const TG_TOKEN_KEY = 'nexus_tg_session_token';
+const COUNTRY_STORAGE_KEY = 'nexus_user_country';
+
+function loadStoredCountry(): string {
+  try {
+    const raw = (localStorage.getItem(COUNTRY_STORAGE_KEY) || 'AUTO').trim().toUpperCase();
+    if (raw === 'AUTO' || raw === 'ALL' || /^[A-Z]{2}$/.test(raw)) return raw;
+    return 'AUTO';
+  } catch {
+    return 'AUTO';
+  }
+}
 
 function loadStoredTelegramUser(): TelegramSessionUser | null {
   try {
@@ -173,6 +204,13 @@ function NexusApp() {
   const [showMoreTabs, setShowMoreTabs] = useState(false);
   const [cursorsEnabled, setCursorsEnabled] = useState(true);
   const [cmdPaletteOpen, setCmdPaletteOpen] = useState(false);
+  const [miniBrowserOpen, setMiniBrowserOpen] = useState(false);
+  const [miniBrowserUrl, setMiniBrowserUrl] = useState('');
+
+  const openMiniBrowser = useCallback((url?: string) => {
+    if (url) setMiniBrowserUrl(url);
+    setMiniBrowserOpen(true);
+  }, []);
 
   const handleMiniAppBack = useCallback(() => {
     if (cmdPaletteOpen) {
@@ -195,13 +233,36 @@ function NexusApp() {
 
   // Public overview state (works without login!)
   const [country, setCountry] = useState<CountryInfo | null>(null);
+  const [selectedCountry, setSelectedCountry] = useState<string>(() => loadStoredCountry());
   const [trial, setTrial] = useState<TrialInfo | null>(null);
+  const [liveSubUrl, setLiveSubUrl] = useState<string>('');
+  const [curationPolicy, setCurationPolicy] = useState<CurationPolicy | null>(null);
   const [publicServers, setPublicServers] = useState<PublicServerItem[]>([]);
   const [scheduler, setScheduler] = useState<SchedulerStatus | null>(null);
   const [geminiConfigured, setGeminiConfigured] = useState(false);
   const [telegramStatus, setTelegramStatus] = useState<TelegramStatus | null>(null);
+  const [tunnelStatus, setTunnelStatus] = useState<PublicTunnelStatus | null>(null);
+  const [tunnelBusy, setTunnelBusy] = useState(false);
   const [aiRecommendation, setAiRecommendation] = useState<AiNodeRecommendation | null>(null);
   const [pendingTrialFilter, setPendingTrialFilter] = useState<ChatTrialAction | null>(null);
+
+  const handleSelectCountry = useCallback((code: string) => {
+    const normalized = (code || 'AUTO').trim().toUpperCase();
+    const safe = normalized === 'AUTO' || normalized === 'ALL' || /^[A-Z]{2}$/.test(normalized) ? normalized : 'AUTO';
+    setSelectedCountry(safe);
+    try {
+      localStorage.setItem(COUNTRY_STORAGE_KEY, safe);
+    } catch {
+      // ignore storage quota errors
+    }
+  }, []);
+
+  const effectiveCountryCode =
+    selectedCountry !== 'AUTO'
+      ? selectedCountry
+      : country?.countryCode && country.countryCode !== 'UNK'
+      ? country.countryCode
+      : 'ALL';
 
   // Optional cabinet state
   const [loadingData, setLoadingData] = useState(false);
@@ -216,7 +277,7 @@ function NexusApp() {
   const [agents, setAgents] = useState<Agent[]>([]);
   const [settings, setSettings] = useState<SystemSettings | null>(null);
 
-  const isAdmin = isVerifiedAdmin(user) && userRole === 'admin';
+  const isAdmin = isVerifiedAdminUser(user) && userRole === 'admin';
   const isSignedInAny = Boolean(user || tgUser);
 
   const displayName = user
@@ -230,7 +291,8 @@ function NexusApp() {
   const agentChat = useAgentChat({
     authorName: displayName,
     getContext: () => ({
-      visitorCountry: country?.countryCode || 'UNK',
+      visitorCountry: effectiveCountryCode,
+      selectedCountry,
       onlineCount: realtime.onlineCount,
       visibleServers: publicServers.length,
       schedulerActive: scheduler?.active ?? false,
@@ -263,22 +325,38 @@ function NexusApp() {
     setMobileMenuOpen(false);
   }, []);
 
+  const tunnelRetryTimerRef = useRef<number | null>(null);
+
   const loadPublicOverview = useCallback(async () => {
     try {
       const data = await apiFetch<{
         country: CountryInfo;
         trial: TrialInfo;
+        liveSubUrl?: string;
+        curationPolicy?: CurationPolicy;
         servers: PublicServerItem[];
         scheduler?: SchedulerStatus;
         geminiConfigured: boolean;
         telegram: TelegramStatus;
+        tunnel?: PublicTunnelStatus;
       }>('/api/public/overview', {}, false);
       setCountry(data.country);
       setTrial(data.trial);
+      if (data.liveSubUrl) setLiveSubUrl(data.liveSubUrl);
+      if (data.curationPolicy) setCurationPolicy(data.curationPolicy);
       setPublicServers(data.servers || []);
       if (data.scheduler) setScheduler(data.scheduler);
       setGeminiConfigured(Boolean(data.geminiConfigured));
       setTelegramStatus(data.telegram);
+      if (data.tunnel) {
+        setTunnelStatus(data.tunnel);
+        if (data.tunnel.connecting && !data.tunnel.active && tunnelRetryTimerRef.current === null) {
+          tunnelRetryTimerRef.current = window.setTimeout(() => {
+            tunnelRetryTimerRef.current = null;
+            void loadPublicOverview();
+          }, 2800);
+        }
+      }
     } catch (err) {
       console.warn('Public overview load failed:', err);
     }
@@ -293,53 +371,194 @@ function NexusApp() {
     }
   }, []);
 
-  // Sync cursor & chat display identity over WebSocket
-  useEffect(() => {
-    if (user) {
-      realtime.identify(user.displayName || user.email?.split('@')[0] || 'Admin', 'google');
-    } else if (tgUser) {
-      realtime.identify(tgUser.username ? `@${tgUser.username}` : tgUser.displayName, 'telegram');
+  const handleRestartTunnel = useCallback(async (provider?: 'localtunnel' | 'localhost.run') => {
+    if (tunnelBusy) return;
+    setTunnelBusy(true);
+    try {
+      const res = await apiFetch<{
+        tunnel: PublicTunnelStatus;
+        trial?: TrialInfo;
+        liveSubUrl?: string;
+        telegram?: TelegramStatus;
+      }>(
+        '/api/public/tunnel/restart',
+        {
+          method: 'POST',
+          body: provider ? JSON.stringify({ provider }) : undefined,
+        },
+        false
+      );
+      setTunnelStatus(res.tunnel);
+      if (res.trial) setTrial(res.trial);
+      if (res.liveSubUrl) setLiveSubUrl(res.liveSubUrl);
+      if (res.telegram) setTelegramStatus(res.telegram);
+      if (res.tunnel?.active && res.tunnel.url) {
+        miniApp.haptic('success');
+        pushToast(`Проверенный домен готов: ${res.tunnel.url.replace(/^https:\/\//, '')}`, 'ok');
+      } else {
+        pushToast(
+          provider === 'localhost.run'
+            ? 'Переключаю и проверяю localhost.run (без пароля в браузере)…'
+            : 'Подключаю и проверяю проверенный домен LocalTunnel…',
+          'info'
+        );
+      }
+    } catch (err: any) {
+      miniApp.haptic('error');
+      pushToast(err?.message || 'Не удалось обновить внешний домен.', 'err');
+    } finally {
+      setTunnelBusy(false);
     }
-  }, [user, tgUser, realtime.identify]);
+  }, [tunnelBusy, miniApp, pushToast]);
 
-  // Initial public load + Firebase Auth listener + Telegram WebApp auto-auth
+  const lastIdentifyKeyRef = useRef<string>('');
+  const tgAutoAuthAttemptedRef = useRef(false);
+
+  // Sync cursor & chat display identity (and user country) over WebSocket without duplicate emits
+  useEffect(() => {
+    const countryParam =
+      effectiveCountryCode && effectiveCountryCode !== 'ALL' ? effectiveCountryCode : undefined;
+    let nextName = realtime.selfUser?.displayName || 'Гость';
+    let nextType: 'google' | 'telegram' | 'guest' = 'guest';
+    if (user) {
+      nextName = user.displayName || user.email?.split('@')[0] || 'Admin';
+      nextType = 'google';
+    } else if (tgUser) {
+      nextName = tgUser.username ? `@${tgUser.username}` : tgUser.displayName;
+      nextType = 'telegram';
+    }
+    const key = `${nextName}|${nextType}|${countryParam || ''}`;
+    if (lastIdentifyKeyRef.current === key) return;
+    if (nextType === 'guest' && !countryParam) return;
+    lastIdentifyKeyRef.current = key;
+    realtime.identify(nextName, nextType, countryParam);
+  }, [user, tgUser, effectiveCountryCode, realtime.identify, realtime.selfUser?.displayName]);
+
+  const firebaseUnsubRef = useRef<(() => void) | null>(null);
+
+  const ensureFirebaseAuthInit = useCallback(async () => {
+    if (firebaseUnsubRef.current) return;
+    try {
+      const [{ onAuthStateChanged }, fb] = await Promise.all([
+        import('firebase/auth'),
+        loadFirebaseLib(),
+      ]);
+      registerAuthTokenGetter(async () => {
+        const cur = fb.auth.currentUser;
+        return cur ? cur.getIdToken() : null;
+      });
+      if (!firebaseUnsubRef.current) {
+        firebaseUnsubRef.current = onAuthStateChanged(fb.auth, (currentUser) => {
+          setUser(currentUser);
+          setAuthReady(true);
+          if (currentUser) {
+            try {
+              localStorage.setItem('nexus_fb_hint', '1');
+            } catch {
+              // ignore storage errors
+            }
+            void fb.testConnection();
+          } else {
+            try {
+              localStorage.removeItem('nexus_fb_hint');
+            } catch {
+              // ignore storage errors
+            }
+            setUserRole('viewer');
+            setSources([]);
+            setSourceRuns([]);
+            setNodes([]);
+            setQuarantineItems([]);
+            setEvents([]);
+            setAuditLogs([]);
+            setSettings(null);
+          }
+        });
+      }
+    } catch (err) {
+      console.warn('Deferred Firebase init failed:', err);
+      setAuthReady(true);
+    }
+  }, []);
+
+  // Initial fast public load + deferred background preloading of lightweight modules
   useEffect(() => {
     void loadPublicOverview();
-    void testConnection();
 
-    // Auto-authenticate if opened inside Telegram Mini App
-    const tgWebApp = window.Telegram?.WebApp;
-    if (tgWebApp?.initData) {
-      tgWebApp.ready?.();
-      apiFetch<{ user: TelegramSessionUser }>(
-        '/api/auth/telegram',
-        { method: 'POST', body: JSON.stringify({ initData: tgWebApp.initData }) },
-        false
-      )
-        .then((res) => {
-          localStorage.setItem(TG_STORAGE_KEY, JSON.stringify(res.user));
-          localStorage.setItem(TG_TOKEN_KEY, res.user.sessionToken);
-          setTgUser(res.user);
-        })
-        .catch((err) => console.warn('Telegram WebApp auth skipped:', err));
-    }
+    let cancelled = false;
 
-    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
-      setUser(currentUser);
-      setAuthReady(true);
-      if (!currentUser) {
-        setUserRole('viewer');
-        setSources([]);
-        setSourceRuns([]);
-        setNodes([]);
-        setQuarantineItems([]);
-        setEvents([]);
-        setAuditLogs([]);
-        setSettings(null);
+    // Preload only 3 tiny public interactive chunks gently after load (heavy admin views load on hover/navigation)
+    startBackgroundPreload([
+      { id: 'cmd', label: 'Поиск', load: loadCommandPalette },
+      { id: 'tg', label: 'Telegram', load: loadTelegramView },
+      { id: 'browser', label: 'Мини-браузер', load: loadMiniBrowserModal },
+    ]);
+
+    // Only auto-load heavy Firebase SDK for returning Google users; guests stay 100% Firebase-free until Sign-In
+    const initTimer = window.setTimeout(async () => {
+      let shouldAutoInit = false;
+      try {
+        if (localStorage.getItem('nexus_fb_hint') === '1') {
+          shouldAutoInit = true;
+        } else if (typeof indexedDB !== 'undefined' && typeof indexedDB.databases === 'function') {
+          const dbs = await indexedDB.databases();
+          shouldAutoInit = dbs.some((d) => d.name === 'firebaseLocalStorageDb');
+        }
+      } catch {
+        shouldAutoInit = false;
       }
-    });
-    return () => unsubscribe();
-  }, [loadPublicOverview]);
+
+      if (cancelled) return;
+      if (shouldAutoInit) {
+        void ensureFirebaseAuthInit();
+      } else {
+        setAuthReady(true);
+      }
+    }, 2600);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(initTimer);
+      if (tunnelRetryTimerRef.current !== null) {
+        window.clearTimeout(tunnelRetryTimerRef.current);
+        tunnelRetryTimerRef.current = null;
+      }
+      firebaseUnsubRef.current?.();
+      firebaseUnsubRef.current = null;
+    };
+  }, [loadPublicOverview, ensureFirebaseAuthInit]);
+
+  // Refresh public links immediately when the verified tunnel connects, changes URL, or disconnects
+  const lastSeenTunnelUrlRef = useRef<string | null>(null);
+  useEffect(() => {
+    const incoming = realtime.tunnelStatus;
+    if (!incoming) return;
+    setTunnelStatus(incoming);
+    if (incoming.active && incoming.url && incoming.url !== lastSeenTunnelUrlRef.current) {
+      lastSeenTunnelUrlRef.current = incoming.url;
+      void loadPublicOverview();
+    } else if (!incoming.active && lastSeenTunnelUrlRef.current !== null) {
+      lastSeenTunnelUrlRef.current = null;
+      void loadPublicOverview();
+    }
+  }, [realtime.tunnelStatus, loadPublicOverview]);
+
+  // Auto-authenticate when Telegram Mini App initData becomes available (handles deferred script)
+  useEffect(() => {
+    if (!miniApp.initData || tgAutoAuthAttemptedRef.current || tgUser) return;
+    tgAutoAuthAttemptedRef.current = true;
+    apiFetch<{ user: TelegramSessionUser }>(
+      '/api/auth/telegram',
+      { method: 'POST', body: JSON.stringify({ initData: miniApp.initData }) },
+      false
+    )
+      .then((res) => {
+        localStorage.setItem(TG_STORAGE_KEY, JSON.stringify(res.user));
+        localStorage.setItem(TG_TOKEN_KEY, res.user.sessionToken);
+        setTgUser(res.user);
+      })
+      .catch((err) => console.warn('Telegram WebApp auth skipped:', err));
+  }, [miniApp.initData, tgUser]);
 
   // Global Ctrl+K / Cmd+K shortcut for Command Palette
   useEffect(() => {
@@ -358,6 +577,7 @@ function NexusApp() {
       const h = await apiFetch<HealthStatus>('/api/health', {}, false);
       setHealthStatus(h);
       if (h.scheduler) setScheduler(h.scheduler);
+      if (h.tunnel) setTunnelStatus(h.tunnel);
     } catch {
       setHealthStatus(null);
     }
@@ -374,27 +594,29 @@ function NexusApp() {
   }, []);
 
   const loadCabinetData = useCallback(async () => {
-    if (!auth.currentUser) {
+    const fb = await loadFirebaseLib();
+    const currentUser = fb.auth.currentUser;
+    if (!currentUser) {
       await loadHealth();
       if (tgUser) await loadAgents();
       return;
     }
     setLoadingData(true);
     setLoadError(null);
-    const currentUser = auth.currentUser;
     try {
-      const role = await ensureUserRecord(currentUser);
+      const store = await loadFirestoreStore();
+      const role = await store.ensureUserRecord(currentUser);
       setUserRole(role);
-      const adminNow = isVerifiedAdmin(currentUser) && role === 'admin';
+      const adminNow = store.isVerifiedAdmin(currentUser) && role === 'admin';
 
       const [srcRes, runsRes, nodesRes, quarRes, eventsRes, settingsRes, auditRes] = await Promise.all([
-        fetchSources().catch(() => null),
-        fetchSourceRuns().catch(() => null),
-        fetchNodes().catch(() => null),
-        fetchQuarantineItems().catch(() => null),
-        fetchMonitoringEvents().catch(() => null),
-        fetchGlobalSettings().catch(() => null),
-        adminNow ? fetchAuditLogs().catch(() => null) : Promise.resolve([]),
+        store.fetchSources().catch(() => null),
+        store.fetchSourceRuns().catch(() => null),
+        store.fetchNodes().catch(() => null),
+        store.fetchQuarantineItems().catch(() => null),
+        store.fetchMonitoringEvents().catch(() => null),
+        store.fetchGlobalSettings().catch(() => null),
+        adminNow ? store.fetchAuditLogs().catch(() => null) : Promise.resolve([]),
       ]);
 
       if (srcRes) setSources(srcRes);
@@ -423,7 +645,9 @@ function NexusApp() {
     setAuthError(null);
     setSigningIn(true);
     try {
-      await loginWithGoogle();
+      await ensureFirebaseAuthInit();
+      const fb = await loadFirebaseLib();
+      await fb.loginWithGoogle();
     } catch (err: any) {
       setAuthError(err?.message || 'Не удалось выполнить вход через Google.');
     } finally {
@@ -446,14 +670,29 @@ function NexusApp() {
 
   const handleSignOutAll = async () => {
     try {
-      if (user) await logoutUser();
+      if (user) {
+        const fb = await loadFirebaseLib();
+        await fb.logoutUser();
+      }
       if (tgUser) handleTelegramLogout();
     } catch (err: any) {
       setLoadError(err?.message || 'Ошибка выхода из аккаунта.');
     }
   };
 
+  const prefetchTab = useCallback((tab: string) => {
+    if (tab === 'ai_chat') prefetchModule('ai_chat', loadAgentChatWidget);
+    else if (tab === 'telegram') prefetchModule('tg', loadTelegramView);
+    else if (tab === 'dashboard') prefetchModule('dashboard', loadDashboardView);
+    else if (tab === 'sources') prefetchModule('sources', loadSourcesView);
+    else if (tab === 'nodes') prefetchModule('nodes', loadNodesView);
+    else if (tab === 'agents' || tab === 'ai_control' || tab === 'monitoring' || tab === 'settings') {
+      prefetchModule('secondary', loadSecondaryViews);
+    }
+  }, []);
+
   const handleNavigate = (tab: string) => {
+    prefetchTab(tab);
     setActiveTab(tab as TabId);
     setMobileMenuOpen(false);
   };
@@ -546,22 +785,37 @@ function NexusApp() {
           lastChecked: n.lastChecked,
         }));
 
+  const activeRemoteCursorCount = realtime.users.filter(
+    (u) =>
+      u.id !== realtime.selfId &&
+      (!realtime.selfClientId || u.clientId !== realtime.selfClientId) &&
+      u.cursorVisible &&
+      u.isActive !== false &&
+      u.hasMoved !== false
+  ).length;
+
   return (
-    <div className="min-h-screen tg-viewport-root flex flex-col">
+    <div className={`min-h-screen tg-viewport-root flex flex-col${miniApp.isMiniApp ? ' tg-miniapp-active' : ''}`}>
+      <MiniLoadProgress />
       <NotebookInkFilter />
-      {/* Real-time multiplayer pen cursors, ink trails & click ripples */}
-      <LiveCursors
-        users={realtime.users}
-        selfId={realtime.selfId}
-        ripples={realtime.ripples}
-        trails={realtime.trails}
-        enabled={cursorsEnabled}
-      />
+      {/* Real-time multiplayer pen cursors (lazy-loaded only when connected/enabled) */}
+      {cursorsEnabled && realtime.connected && (
+        <Suspense fallback={null}>
+          <LiveCursors
+            users={realtime.users}
+            selfId={realtime.selfId}
+            selfClientId={realtime.selfClientId}
+            ripples={realtime.ripples}
+            trails={realtime.trails}
+            enabled={cursorsEnabled}
+          />
+        </Suspense>
+      )}
 
       {/* Unified Notebook Sheet (no left sidebar — menu lives inside the notebook) */}
-      <div className="notebook-page-shell flex-1 w-full max-w-5xl mx-auto px-3 sm:px-6 lg:pl-12 lg:pr-8 pt-2.5 sm:pt-4 pb-24 lg:pb-12 flex flex-col gap-4">
+      <div className="notebook-page-shell flex-1 w-full max-w-none px-2 sm:px-4 md:px-6 lg:pl-11 lg:pr-6 pt-2.5 sm:pt-4 pb-24 lg:pb-12 flex flex-col gap-4">
         {/* Compact inner notebook header */}
-        <header className="pt-1 pb-2.5 border-b border-dashed border-[#174A83]/40 flex flex-col gap-2.5 shrink-0">
+        <header className="pt-1 pt-safe-top pb-2.5 border-b border-dashed border-[#174A83]/40 flex flex-col gap-2.5 shrink-0">
           <div className="flex items-center justify-between gap-2">
             {/* Brand + active sheet title + live online count */}
             <button
@@ -596,7 +850,17 @@ function NexusApp() {
               >
                 <MousePointer2 className="w-3.5 h-3.5 shrink-0" />
                 <span className="hidden sm:inline">Курсоры</span>
-                <span className="font-mono text-[10px] tabular-nums">{Math.max(0, realtime.onlineCount - 1)}</span>
+                <span className="font-mono text-[10px] tabular-nums">{activeRemoteCursorCount}</span>
+              </button>
+
+              <button
+                onClick={() => openMiniBrowser(trial?.url)}
+                className="inline-flex items-center gap-1 px-2 py-1 text-xs font-notes border border-dashed border-[#174A83]/45 text-[#174A83] rounded hover:border-[#174A83] hover:bg-[#174A83]/5 cursor-pointer whitespace-nowrap shrink-0"
+                title="Открыть встроенный мини-браузер"
+                aria-label="Мини-браузер"
+              >
+                <Globe className="w-3.5 h-3.5 shrink-0" />
+                <span className="hidden md:inline">Браузер</span>
               </button>
 
               <button
@@ -610,16 +874,20 @@ function NexusApp() {
                 <kbd className="hidden lg:inline font-mono text-[10px] text-[#174A83]/70">⌘K</kbd>
               </button>
 
-              <button
-                onClick={() => void (user ? loadCabinetData() : loadPublicOverview())}
-                disabled={loadingData}
-                className="inline-flex items-center gap-1 px-2 py-1 text-xs font-notes border border-dashed border-[#174A83]/45 text-[#174A83] rounded hover:border-[#174A83] hover:bg-[#174A83]/5 disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
-                title="Обновить"
-                aria-label="Обновить данные"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${loadingData ? 'animate-spin' : ''}`} />
-                <span className="hidden sm:inline">Обновить</span>
-              </button>
+              <RefreshAuthMenu
+                loadingData={loadingData}
+                telegramStatus={telegramStatus}
+                telegramUser={tgUser}
+                tunnelStatus={tunnelStatus}
+                tunnelBusy={tunnelBusy}
+                onRefresh={() => void (user ? loadCabinetData() : loadPublicOverview())}
+                onRestartTunnel={handleRestartTunnel}
+                onTelegramLogin={handleTelegramLogin}
+                onTelegramLogout={handleTelegramLogout}
+                onOpenTelegramTab={() => handleNavigate('telegram')}
+                onOpenBotLink={miniApp.openBotLink}
+                onHaptic={miniApp.haptic}
+              />
 
               {isSignedInAny ? (
                 <button
@@ -651,6 +919,8 @@ function NexusApp() {
                 return (
                   <button
                     key={item.id}
+                    onMouseEnter={() => prefetchTab(item.id)}
+                    onFocus={() => prefetchTab(item.id)}
                     onClick={() => {
                       miniApp.haptic('light');
                       handleNavigate(item.id);
@@ -735,7 +1005,11 @@ function NexusApp() {
           {activeTab === 'home' && (
             <PublicHomeView
               country={country}
+              selectedCountry={selectedCountry}
+              onSelectCountry={handleSelectCountry}
               trial={trial}
+              liveSubUrl={liveSubUrl}
+              curationPolicy={curationPolicy}
               servers={displayedServers}
               scheduler={scheduler}
               onlineCount={realtime.onlineCount}
@@ -746,6 +1020,9 @@ function NexusApp() {
               agentEntries={realtime.agentEntries}
               geminiConfigured={geminiConfigured}
               telegramStatus={telegramStatus}
+              tunnelStatus={tunnelStatus}
+              tunnelBusy={tunnelBusy}
+              onRestartTunnel={handleRestartTunnel}
               authorName={displayName}
               chatMessages={agentChat.messages}
               chatBusy={agentChat.busy}
@@ -769,40 +1046,49 @@ function NexusApp() {
               onOpenAiChat={() => handleNavigate('ai_chat')}
               onOpenTelegram={() => handleNavigate('telegram')}
               onOpenCabinet={() => handleNavigate('dashboard')}
+              onOpenMiniBrowser={openMiniBrowser}
             />
           )}
 
           {activeTab === 'ai_chat' && (
             <div className="max-w-3xl mx-auto">
-              <AgentChatWidget
-                messages={agentChat.messages}
-                busy={agentChat.busy}
-                geminiConfigured={geminiConfigured}
-                authorName={displayName}
-                isMiniApp={miniApp.isMiniApp}
-                mode="fullscreen"
-                onSend={agentChat.sendMessage}
-                onReset={agentChat.resetConversation}
-                onCopyText={handleCopyFromChat}
-                onShareUrl={(url, text) => void miniApp.shareUrl(url, text)}
-                onApplyTrialAction={handleApplyTrialAction}
-                onHaptic={miniApp.haptic}
-              />
+              <Suspense fallback={<SheetFallback label="Открываем чат с ИИ-агентом…" />}>
+                <AgentChatWidget
+                  messages={agentChat.messages}
+                  busy={agentChat.busy}
+                  geminiConfigured={geminiConfigured}
+                  authorName={displayName}
+                  isMiniApp={miniApp.isMiniApp}
+                  mode="fullscreen"
+                  onSend={agentChat.sendMessage}
+                  onReset={agentChat.resetConversation}
+                  onCopyText={handleCopyFromChat}
+                  onShareUrl={(url, text) => void miniApp.shareUrl(url, text)}
+                  onApplyTrialAction={handleApplyTrialAction}
+                  onHaptic={miniApp.haptic}
+                />
+              </Suspense>
             </div>
           )}
 
           {activeTab === 'telegram' && (
-            <TelegramView
-              telegramStatus={telegramStatus}
-              telegramUser={tgUser}
-              isAdmin={isAdmin}
-              isMiniApp={miniApp.isMiniApp}
-              miniAppPlatform={miniApp.platform}
-              onHaptic={miniApp.haptic}
-              onTelegramLogin={handleTelegramLogin}
-              onTelegramLogout={handleTelegramLogout}
-              onRefreshOverview={loadPublicOverview}
-            />
+            <Suspense fallback={<SheetFallback label="Загружаем лист Telegram…" />}>
+              <TelegramView
+                telegramStatus={telegramStatus}
+                telegramUser={tgUser}
+                tunnelStatus={tunnelStatus}
+                tunnelBusy={tunnelBusy}
+                onRestartTunnel={handleRestartTunnel}
+                isAdmin={isAdmin}
+                isMiniApp={miniApp.isMiniApp}
+                miniAppPlatform={miniApp.platform}
+                onHaptic={miniApp.haptic}
+                onOpenBotLink={miniApp.openBotLink}
+                onTelegramLogin={handleTelegramLogin}
+                onTelegramLogout={handleTelegramLogout}
+                onRefreshOverview={loadPublicOverview}
+              />
+            </Suspense>
           )}
 
           {/* Optional Cabinet gate only when opening private admin/Firestore sections */}
@@ -847,111 +1133,148 @@ function NexusApp() {
           )}
 
           {activeTab === 'dashboard' && user && (
-            <DashboardView
-              sources={sources}
-              nodes={nodes}
-              quarantineItems={quarantineItems}
-              events={events}
-              scheduler={scheduler}
-              healthStatus={healthStatus}
-              isAdmin={isAdmin}
-              onRefresh={() => void loadCabinetData()}
-              onNavigate={handleNavigate}
-              onSchedulerAction={handleSchedulerAction}
-              onWorkerPoolAction={handleWorkerPoolAction}
-            />
+            <Suspense fallback={<SheetFallback label="Загружаем обзор и графики…" />}>
+              <DashboardView
+                sources={sources}
+                nodes={nodes}
+                quarantineItems={quarantineItems}
+                events={events}
+                scheduler={scheduler}
+                healthStatus={healthStatus}
+                isAdmin={isAdmin}
+                onRefresh={() => void loadCabinetData()}
+                onNavigate={handleNavigate}
+                onSchedulerAction={handleSchedulerAction}
+                onWorkerPoolAction={handleWorkerPoolAction}
+              />
+            </Suspense>
           )}
 
           {activeTab === 'sources' && user && (
-            <SourcesView
-              sources={sources}
-              sourceRuns={sourceRuns}
-              nodes={nodes}
-              quarantineItems={quarantineItems}
-              isAdmin={isAdmin}
-              actorEmail={user.email || 'unknown'}
-              actorUid={user.uid}
-              onDataChanged={loadCabinetData}
-            />
+            <Suspense fallback={<SheetFallback label="Загружаем каталог источников…" />}>
+              <SourcesView
+                sources={sources}
+                sourceRuns={sourceRuns}
+                nodes={nodes}
+                quarantineItems={quarantineItems}
+                isAdmin={isAdmin}
+                actorEmail={user.email || 'unknown'}
+                actorUid={user.uid}
+                onDataChanged={loadCabinetData}
+              />
+            </Suspense>
           )}
 
           {activeTab === 'nodes' && user && (
-            <NodesView nodes={nodes} isAdmin={isAdmin} onDataChanged={loadCabinetData} />
+            <Suspense fallback={<SheetFallback label="Загружаем список узлов…" />}>
+              <NodesView nodes={nodes} isAdmin={isAdmin} onDataChanged={loadCabinetData} />
+            </Suspense>
           )}
 
           {activeTab === 'agents' && user && (
-            <AgentsView agents={agents} isAdmin={isAdmin} onRefreshAgents={loadAgents} />
+            <Suspense fallback={<SheetFallback label="Загружаем агентов…" />}>
+              <AgentsView agents={agents} isAdmin={isAdmin} onRefreshAgents={loadAgents} />
+            </Suspense>
           )}
 
           {activeTab === 'ai' && user && (
-            <AiControlView sources={sources} nodes={nodes} isAdmin={isAdmin} />
+            <Suspense fallback={<SheetFallback label="Загружаем панель Gemini AI…" />}>
+              <AiControlView sources={sources} nodes={nodes} isAdmin={isAdmin} />
+            </Suspense>
           )}
 
           {activeTab === 'monitoring' && user && (
-            <MonitoringView events={events} auditLogs={auditLogs} isAdmin={isAdmin} />
+            <Suspense fallback={<SheetFallback label="Загружаем мониторинг…" />}>
+              <MonitoringView events={events} auditLogs={auditLogs} isAdmin={isAdmin} />
+            </Suspense>
           )}
 
           {activeTab === 'settings' && user && (
-            <SettingsView
-              settings={settings}
-              scheduler={scheduler}
-              isAdmin={isAdmin}
-              actorEmail={user.email || 'unknown'}
-              actorUid={user.uid}
-              onSaved={loadCabinetData}
-            />
+            <Suspense fallback={<SheetFallback label="Загружаем настройки…" />}>
+              <SettingsView
+                settings={settings}
+                scheduler={scheduler}
+                isAdmin={isAdmin}
+                actorEmail={user.email || 'unknown'}
+                actorUid={user.uid}
+                onSaved={loadCabinetData}
+              />
+            </Suspense>
           )}
 
           {activeTab === 'subscriptions' && (
-            <NotImplementedView
-              title="Individual Subscriptions & Exporters"
-              phase="PHASE 5"
-              description="Синхронизация персональных подписок и постоянных токенов запланирована на фазу 5. Временная 30-минутная пробная ссылка уже работает на Главной странице."
-            />
+            <Suspense fallback={<SheetFallback />}>
+              <NotImplementedView
+                title="Individual Subscriptions & Exporters"
+                phase="PHASE 5"
+                description="Синхронизация персональных подписок и постоянных токенов запланирована на фазу 5. Временная 30-минутная пробная ссылка уже работает на Главной странице."
+              />
+            </Suspense>
           )}
 
           {activeTab === 'family' && (
-            <NotImplementedView
-              title="Family & Device Profiles"
-              phase="PHASE 5"
-              description="Управление семейными профилями, политиками выбора узлов, квотами и изоляцией клиентских токенов запланировано на фазу 5."
-            />
+            <Suspense fallback={<SheetFallback />}>
+              <NotImplementedView
+                title="Family & Device Profiles"
+                phase="PHASE 5"
+                description="Управление семейными профилями, политиками выбора узлов, квотами и изоляцией клиентских токенов запланировано на фазу 5."
+              />
+            </Suspense>
           )}
 
           {activeTab === 'map' && (
-            <NotImplementedView
-              title="Global Network Map"
-              phase="PHASE 6"
-              description="Интерактивная карта маршрутизации на базе MapLibre GL и внешнего GeoIP/ASN-провайдера появится на фазе 6."
-            />
+            <Suspense fallback={<SheetFallback />}>
+              <NotImplementedView
+                title="Global Network Map"
+                phase="PHASE 6"
+                description="Интерактивная карта маршрутизации на базе MapLibre GL и внешнего GeoIP/ASN-провайдера появится на фазе 6."
+              />
+            </Suspense>
           )}
 
           {activeTab === 'lab' && (
-            <NotImplementedView
-              title="Tunnel Probe Laboratory"
-              phase="PHASE 6"
-              description="Глубокие проверки реальных VPN-туннелей (xray / sing-box) и измерение пропускной способности требуют отдельного Cloud Run worker-сервиса."
-            />
+            <Suspense fallback={<SheetFallback />}>
+              <NotImplementedView
+                title="Tunnel Probe Laboratory"
+                phase="PHASE 6"
+                description="Глубокие проверки реальных VPN-туннелей (xray / sing-box) и измерение пропускной способности требуют отдельного Cloud Run worker-сервиса."
+              />
+            </Suspense>
           )}
         </main>
       </div>
 
-      <CommandPalette
-        open={cmdPaletteOpen}
-        onClose={() => setCmdPaletteOpen(false)}
-        navItems={[...PUBLIC_NAV, ...CABINET_NAV, ...PLANNED_NAV].map((n) => ({ id: n.id, label: n.label }))}
-        servers={displayedServers}
-        onNavigate={handleNavigate}
-        onRefresh={() => {
-          void (user ? loadCabinetData() : loadPublicOverview());
-          pushToast('Обновление данных…', 'info');
-        }}
-        onRunProbeSample={() => void handleQuickProbeSample()}
-        onMeasurePing={() => {
-          realtime.sendPing();
-          pushToast('Запрос пинга отправлен через WebSocket', 'info');
-        }}
-      />
+      {cmdPaletteOpen && (
+        <Suspense fallback={null}>
+          <CommandPalette
+            open={cmdPaletteOpen}
+            onClose={() => setCmdPaletteOpen(false)}
+            navItems={[...PUBLIC_NAV, ...CABINET_NAV, ...PLANNED_NAV].map((n) => ({ id: n.id, label: n.label }))}
+            servers={displayedServers}
+            onNavigate={handleNavigate}
+            onRefresh={() => {
+              void (user ? loadCabinetData() : loadPublicOverview());
+              pushToast('Обновление данных…', 'info');
+            }}
+            onRunProbeSample={() => void handleQuickProbeSample()}
+            onMeasurePing={() => {
+              realtime.sendPing();
+              pushToast('Запрос пинга отправлен через WebSocket', 'info');
+            }}
+          />
+        </Suspense>
+      )}
+
+      {miniBrowserOpen && (
+        <Suspense fallback={null}>
+          <MiniBrowserModal
+            isOpen={miniBrowserOpen}
+            initialUrl={miniBrowserUrl}
+            defaultTrialUrl={liveSubUrl || trial?.url || ''}
+            onClose={() => setMiniBrowserOpen(false)}
+          />
+        </Suspense>
+      )}
 
       {/* Inline notebook sheet switcher popup for mobile / Telegram Mini App */}
       {mobileMenuOpen && (

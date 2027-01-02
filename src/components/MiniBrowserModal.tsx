@@ -42,7 +42,7 @@ export const MiniBrowserModal: React.FC<MiniBrowserModalProps> = ({
 
   if (!isOpen) return null;
 
-  const runProbe = async (targetUrl?: string) => {
+  const runProbe = async (targetUrl?: string, customHeaders?: Record<string, string>) => {
     const toProbe = (targetUrl || url).trim();
     if (!toProbe) {
       setError('Введите адрес ссылки для проверки.');
@@ -58,6 +58,7 @@ export const MiniBrowserModal: React.FC<MiniBrowserModalProps> = ({
         body: JSON.stringify({
           url: toProbe,
           userAgentPreset: uaPreset,
+          customHeaders,
         }),
       });
       const data = await res.json();
@@ -230,6 +231,29 @@ export const MiniBrowserModal: React.FC<MiniBrowserModalProps> = ({
                 Итоговый RTT: <span className="font-mono">{result.waterfallMs.total} ms</span>
               </div>
             </div>
+
+            {result.httpStatus >= 300 &&
+              result.httpStatus < 400 &&
+              (result.headers['location'] || '').includes('__cookie_check') && (
+                <div className="p-2 bg-amber-50 border border-dashed border-amber-500 text-amber-900 rounded font-hand text-xs sm:text-sm">
+                  Превью-домен AI Studio перенаправляет внешние запросы на авторизацию (<code>/__cookie_check.html</code>), поэтому VPN-клиенты получают HTML вместо подписки. Используйте выданный публичный домен <strong>LocalTunnel</strong> (он проверяется и подставляется автоматически в ссылку на главной) или кнопки «Скопировать ключи» / «Скачать файл подписки».
+                </div>
+              )}
+
+            {result.httpStatus === 511 && (
+              <div className="p-2 bg-amber-50 border border-dashed border-amber-500 text-amber-900 rounded font-hand text-xs sm:text-sm flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  LocalTunnel (<code>loca.lt</code>) показал разовый экран проверки для браузерного <code>User-Agent</code>. Внешние VPN-клиенты (<code>v2rayNG</code>, <code>Happ</code>, <code>Hiddify</code>, <code>Clash</code>, <code>sing-box</code>) или запросы с заголовком <code>Bypass-Tunnel-Reminder</code> проходят напрямую без этого экрана.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void runProbe(url, { 'Bypass-Tunnel-Reminder': 'true' })}
+                  className="px-2.5 py-1 border border-[#002b80] bg-[#002b80] text-white rounded text-xs cursor-pointer whitespace-nowrap"
+                >
+                  Повторить с Bypass-Tunnel-Reminder
+                </button>
+              </div>
+            )}
 
             {/* Waterfall latency breakdown bars */}
             <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5 font-mono text-[11px]">

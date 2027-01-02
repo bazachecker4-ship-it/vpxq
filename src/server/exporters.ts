@@ -22,6 +22,69 @@ interface ParsedCredentials {
   insecure?: boolean;
 }
 
+const VALID_UTLS_FPS = new Set(['chrome', 'firefox', 'safari', 'ios', 'android', 'edge', 'random', 'randomized']);
+
+function normalizeTransport(rawNet?: string | null): string {
+  const n = String(rawNet || 'tcp').toLowerCase().trim();
+  if (!n || n === 'raw' || n === 'none') return 'tcp';
+  if (n === 'http2') return 'h2';
+  return n;
+}
+
+function normalizeFingerprint(rawFp?: string | null): string | undefined {
+  if (!rawFp) return undefined;
+  const f = rawFp.toLowerCase().trim();
+  if (!f) return undefined;
+  if (VALID_UTLS_FPS.has(f)) return f;
+  return 'chrome';
+}
+
+function isExportableInClashOrSingBox(node: VpnNode, creds: ParsedCredentials): boolean {
+  const net = normalizeTransport(creds.network);
+  // Skip experimental transports that break strict Clash Meta / sing-box parsers
+  if (net === 'xhttp' || net === 'splithttp' || net === 'kcp' || net === 'mkcp' || net === 'quic') {
+    return false;
+  }
+  if (!node.hostname || !Number.isInteger(node.port) || node.port < 1 || node.port > 65535) {
+    return false;
+  }
+  return true;
+}
+
+function sanitizeExportUri(uri: string): string {
+  const trimmed = uri.trim();
+  if (trimmed.startsWith('vmess://') || trimmed.startsWith('ss://')) return trimmed;
+  try {
+    const hashIdx = trimmed.indexOf('#');
+    const basePart = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
+    const hashPart = hashIdx >= 0 ? trimmed.slice(hashIdx) : '';
+    const qIdx = basePart.indexOf('?');
+    if (qIdx < 0) return trimmed;
+    const prefix = basePart.slice(0, qIdx);
+    const rawQuery = basePart.slice(qIdx + 1).replace(/^&+/, '');
+    const params = new URLSearchParams(rawQuery);
+    const cleaned = new URLSearchParams();
+    for (const [k, v] of params.entries()) {
+      if (!k) continue;
+      if (v === '' && (k === 'headerType' || k === 'path' || k === 'host' || k === 'serviceName' || k === 'alpn')) {
+        continue;
+      }
+      if (k === 'type' && v.toLowerCase() === 'raw') {
+        cleaned.set('type', 'tcp');
+      } else if (k === 'fp') {
+        const normFp = normalizeFingerprint(v);
+        if (normFp) cleaned.set('fp', normFp);
+      } else {
+        cleaned.set(k, v);
+      }
+    }
+    const qs = cleaned.toString();
+    return qs ? `${prefix}?${qs}${hashPart}` : `${prefix}${hashPart}`;
+  } catch {
+    return trimmed;
+  }
+}
+
 const COUNTRY_RU_LABEL: Record<string, { flag: string; ru: string }> = {
   DE: { flag: '🇩🇪', ru: 'Германия' },
   NL: { flag: '🇳🇱', ru: 'Нидерланды' },
@@ -69,14 +132,16 @@ function extractNodeCredentials(node: VpnNode): ParsedCredentials | null {
     if (node.protocol === 'vless' && raw.startsWith('vless://')) {
       const u = new URL(raw);
       const sec = (u.searchParams.get('security') || '').toLowerCase();
+      const network = normalizeTransport(u.searchParams.get('type'));
+      const tls = sec === 'tls' || sec === 'reality';
       return {
         uuid: u.username,
         sni: u.searchParams.get('sni') || node.hostname,
-        network: (u.searchParams.get('type') || 'tcp').toLowerCase(),
+        network,
         security: sec || 'none',
-        tls: sec === 'tls' || sec === 'reality',
-        flow: u.searchParams.get('flow') || undefined,
-        fp: u.searchParams.get('fp') || undefined,
+        tls,
+        flow: network === 'tcp' && tls ? u.searchParams.get('flow') || undefined : undefined,
+        fp: normalizeFingerprint(u.searchParams.get('fp')),
         pbk: u.searchParams.get('pbk') || undefined,
         sid: u.searchParams.get('sid') || undefined,
         spx: u.searchParams.get('spx') || undefined,
@@ -104,9 +169,9 @@ function extractNodeCredentials(node: VpnNode): ParsedCredentials | null {
       return {
         password: decodeURIComponent(u.username),
         sni: u.searchParams.get('sni') || node.hostname,
-        network: (u.searchParams.get('type') || 'tcp').toLowerCase(),
+        network: normalizeTransport(u.searchParams.get('type')),
         tls: true,
-        fp: u.searchParams.get('fp') || undefined,
+        fp: normalizeFingerprint(u.searchParams.get('fp')),
         alpn: splitAlpn(u.searchParams.get('alpn')),
         path: u.searchParams.get('path') || undefined,
         host: u.searchParams.get('host') || undefined,
@@ -118,7 +183,7 @@ function extractNodeCredentials(node: VpnNode): ParsedCredentials | null {
       const json = JSON.parse(Buffer.from(raw.slice(8).trim(), 'base64').toString('utf8'));
       return {
         uuid: String(json.id || ''),
-        network: String(json.net || 'tcp').toLowerCase(),
+        network: normalizeTransport(String(json.net || 'tcp')),
         tls: json.tls === 'tls',
         path: json.path || undefined,
         host: json.host || undefined,
@@ -127,12 +192,19 @@ function extractNodeCredentials(node: VpnNode): ParsedCredentials | null {
       };
     }
     if (node.protocol === 'shadowsocks' && raw.startsWith('ss://')) {
-      let body = raw.slice(5).split('#')[0].split('?')[0];
+      const body = raw.slice(5).split('#')[0].split('?')[0].trim();
       let decoded = '';
       if (body.includes('@')) {
-        decoded = Buffer.from(body.slice(0, body.lastIndexOf('@')), 'base64').toString('utf8');
+        const userinfo = decodeURIComponent(body.slice(0, body.lastIndexOf('@')));
+        if (userinfo.includes(':')) {
+          decoded = userinfo;
+        } else {
+          const b64 = userinfo.replace(/-/g, '+').replace(/_/g, '/');
+          decoded = Buffer.from(b64, 'base64').toString('utf8');
+        }
       } else {
-        decoded = Buffer.from(body, 'base64').toString('utf8').split('@')[0];
+        const b64 = body.replace(/-/g, '+').replace(/_/g, '/');
+        decoded = Buffer.from(b64, 'base64').toString('utf8').split('@')[0];
       }
       const colonIdx = decoded.indexOf(':');
       if (colonIdx !== -1) {
@@ -174,12 +246,20 @@ export function collectUriLines(
   options?: { ruIds?: Set<string>; tagById?: Map<string, string> }
 ): string[] {
   return nodes
-    .filter((n) => n.rawConfig && /^(vless|vmess|trojan|ss|hysteria2|hy2|socks5|http|https):\/\//i.test(n.rawConfig))
+    .filter(
+      (n) =>
+        n.rawConfig &&
+        Number.isInteger(n.port) &&
+        n.port >= 1 &&
+        n.port <= 65535 &&
+        Boolean(n.hostname) &&
+        /^(vless|vmess|trojan|ss|hysteria2|hy2|socks5|http|https):\/\//i.test(n.rawConfig)
+    )
     .map((n, idx) => {
       const tag =
         options?.tagById?.get(n.id) ||
         formatReadableNodeTag(n, options?.ruIds ? options.ruIds.has(n.id) : false, idx);
-      return rewriteUriRemark(n.rawConfig!, tag);
+      return sanitizeExportUri(rewriteUriRemark(n.rawConfig!, tag));
     });
 }
 
@@ -231,7 +311,7 @@ export function exportClashYaml(
   for (let i = 0; i < nodes.length; i++) {
     const node = nodes[i];
     const creds = extractNodeCredentials(node);
-    if (!creds) {
+    if (!creds || !isExportableInClashOrSingBox(node, creds)) {
       skipped++;
       continue;
     }
@@ -312,6 +392,10 @@ export function exportClashYaml(
       ];
       if (creds.obfs) lines.push(`    obfs: ${yamlStr(creds.obfs)}`);
       if (creds.obfsPassword) lines.push(`    obfs-password: ${yamlStr(creds.obfsPassword)}`);
+      if (creds.alpn && creds.alpn.length > 0) {
+        lines.push(`    alpn:`);
+        creds.alpn.forEach((a) => lines.push(`      - ${yamlStr(a)}`));
+      }
       if (creds.insecure) lines.push(`    skip-cert-verify: true`);
       proxyEntries.push(lines.join('\n'));
     } else if (node.protocol === 'vmess' && creds.uuid) {
@@ -411,7 +495,7 @@ export function exportSingBoxJson(
   for (let i = 0; i < nodes.length; i++) {
     const node = nodes[i];
     const creds = extractNodeCredentials(node);
-    if (!creds) continue;
+    if (!creds || !isExportableInClashOrSingBox(node, creds)) continue;
 
     const baseTag =
       options?.tagById?.get(node.id) ||
@@ -540,12 +624,6 @@ export function exportSingBoxJson(
 
   return JSON.stringify(
     {
-      _nexus_meta: {
-        platform: 'NEXUS VPN Intelligence',
-        subscription: subscriptionName,
-        generated: new Date().toISOString(),
-        exportedNodes: outbounds.length,
-      },
       log: { level: 'info', timestamp: true },
       inbounds: [{ type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: 2080 }],
       outbounds: [

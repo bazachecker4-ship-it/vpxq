@@ -4,6 +4,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 
 export interface LivePresenceUser {
   id: string;
+  clientId: string;
   displayName: string;
   authType: 'guest' | 'telegram' | 'google';
   countryCode: string;
@@ -12,6 +13,9 @@ export interface LivePresenceUser {
   cursorX: number; // normalized 0..1
   cursorY: number; // normalized 0..1
   cursorVisible: boolean;
+  hasMoved: boolean;
+  isActive: boolean;
+  lastMoveAt: number;
   lastSeen: number;
 }
 
@@ -36,7 +40,7 @@ const CURSOR_PALETTE = [
   '#1D4ED8', // Cobalt ink
 ];
 
-const COUNTRY_NAMES: Record<string, string> = {
+export const COUNTRY_NAMES: Record<string, string> = {
   RU: 'Россия',
   DE: 'Германия',
   NL: 'Нидерланды',
@@ -71,7 +75,10 @@ const COUNTRY_NAMES: Record<string, string> = {
   AU: 'Австралия',
   BE: 'Бельгия',
   IE: 'Ирландия',
+  HK: 'Гонконг',
 };
+
+const CURSOR_IDLE_HIDE_MS = 10_000; // Hide remote cursor after 10s of inactivity
 
 export function detectClientCountryFromHeaders(headers: IncomingMessage['headers']): {
   countryCode: string;
@@ -105,6 +112,12 @@ export function detectClientCountryFromHeaders(headers: IncomingMessage['headers
   };
 }
 
+function sanitizeClientId(raw: unknown): string {
+  const s = String(raw || '').trim();
+  if (/^[a-zA-Z0-9_-]{8,64}$/.test(s)) return s;
+  return `cid_${crypto.randomBytes(6).toString('hex')}`;
+}
+
 class RealtimeHub {
   private wss: WebSocketServer | null = null;
   private clients = new Map<string, { ws: WebSocket; user: LivePresenceUser; lastCursorBroadcast: number }>();
@@ -117,13 +130,37 @@ class RealtimeHub {
     this.wss = new WebSocketServer({ server, path: '/ws', maxPayload: 32 * 1024 });
 
     this.wss.on('connection', (ws, req) => {
+      const reqUrl = new URL(req.url || '/ws', 'http://localhost');
+      const clientId = sanitizeClientId(reqUrl.searchParams.get('clientId'));
       const id = `u_${crypto.randomBytes(6).toString('hex')}`;
-      const shortTag = id.slice(2, 6).toUpperCase();
+      const shortTag = clientId.replace(/[^a-zA-Z0-9]/g, '').slice(-4).toUpperCase() || id.slice(2, 6).toUpperCase();
       const geo = detectClientCountryFromHeaders(req.headers);
-      const color = CURSOR_PALETTE[this.colorIndex++ % CURSOR_PALETTE.length];
+
+      // Deduplicate: close any previous active socket from the exact same browser clientId
+      let existingColor: string | null = null;
+      for (const [oldId, oldEntry] of this.clients.entries()) {
+        if (oldEntry.user.clientId === clientId) {
+          existingColor = oldEntry.user.color;
+          this.clients.delete(oldId);
+          try {
+            oldEntry.ws.close(4000, 'replaced_by_new_tab');
+          } catch {
+            // ignore
+          }
+          this.broadcastExcept(id, {
+            type: 'user:left',
+            userId: oldId,
+            onlineCount: this.getOnlineCount(),
+          });
+        }
+      }
+
+      const color = existingColor || CURSOR_PALETTE[this.colorIndex++ % CURSOR_PALETTE.length];
+      const now = Date.now();
 
       const user: LivePresenceUser = {
         id,
+        clientId,
         displayName: `Гость-${shortTag}`,
         authType: 'guest',
         countryCode: geo.countryCode,
@@ -132,7 +169,10 @@ class RealtimeHub {
         cursorX: 0.5,
         cursorY: 0.5,
         cursorVisible: false,
-        lastSeen: Date.now(),
+        hasMoved: false,
+        isActive: true,
+        lastMoveAt: 0,
+        lastSeen: now,
       };
 
       this.clients.set(id, { ws, user, lastCursorBroadcast: 0 });
@@ -141,6 +181,7 @@ class RealtimeHub {
       this.sendJson(ws, {
         type: 'init',
         selfId: id,
+        selfClientId: clientId,
         self: user,
         users: this.getPublicUsers(),
         agentEntries: this.agentEntries.slice(0, 60),
@@ -150,13 +191,13 @@ class RealtimeHub {
       this.broadcastExcept(id, {
         type: 'user:joined',
         user,
-        onlineCount: this.clients.size,
+        onlineCount: this.getOnlineCount(),
       });
 
-      // Also broadcast updated count to self
+      // Broadcast accurate deduplicated online count to self
       this.sendJson(ws, {
         type: 'presence:count',
-        onlineCount: this.clients.size,
+        onlineCount: this.getOnlineCount(),
       });
 
       ws.on('message', (raw) => {
@@ -170,21 +211,22 @@ class RealtimeHub {
         }
       });
 
-      ws.on('close', () => {
+      const removeClient = () => {
+        const current = this.clients.get(id);
+        if (!current || current.ws !== ws) return;
         this.clients.delete(id);
         this.broadcastAll({
           type: 'user:left',
           userId: id,
-          onlineCount: this.clients.size,
+          onlineCount: this.getOnlineCount(),
         });
-      });
+      };
 
-      ws.on('error', () => {
-        this.clients.delete(id);
-      });
+      ws.on('close', removeClient);
+      ws.on('error', removeClient);
     });
 
-    // Heartbeat & idle cleanup every 30s
+    // Heartbeat, idle-cursor suppression & dead-socket cleanup every 5s
     this.cleanupTimer = setInterval(() => {
       const now = Date.now();
       for (const [id, entry] of this.clients.entries()) {
@@ -198,38 +240,65 @@ class RealtimeHub {
           this.broadcastAll({
             type: 'user:left',
             userId: id,
-            onlineCount: this.clients.size,
+            onlineCount: this.getOnlineCount(),
+          });
+          continue;
+        }
+        // Automatically mark idle cursors invisible so inactive users disappear cleanly
+        if (entry.user.cursorVisible && now - entry.user.lastMoveAt > CURSOR_IDLE_HIDE_MS) {
+          entry.user.cursorVisible = false;
+          entry.user.isActive = false;
+          this.broadcastExcept(id, {
+            type: 'cursor:move',
+            userId: id,
+            x: entry.user.cursorX,
+            y: entry.user.cursorY,
+            visible: false,
+            isActive: false,
+            hasMoved: entry.user.hasMoved,
+            lastMoveAt: entry.user.lastMoveAt,
           });
         }
       }
-    }, 30_000);
+    }, 5_000);
   }
 
-  private handleClientMessage(clientId: string, msg: Record<string, any>) {
-    const entry = this.clients.get(clientId);
+  private handleClientMessage(socketId: string, msg: Record<string, any>) {
+    const entry = this.clients.get(socketId);
     if (!entry) return;
-    entry.user.lastSeen = Date.now();
+    const now = Date.now();
+    entry.user.lastSeen = now;
 
     if (msg.type === 'cursor:move') {
-      const now = Date.now();
-      // Server-side throttle (25Hz max per client)
-      if (now - entry.lastCursorBroadcast < 38) return;
+      const visible = Boolean(msg.visible);
+      // Always allow immediate hide events; throttle visible moves to ~25Hz
+      if (visible && now - entry.lastCursorBroadcast < 38) return;
+
       const x = Number(msg.x);
       const y = Number(msg.y);
-      const visible = Boolean(msg.visible);
-      if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+      if (visible && (!Number.isFinite(x) || !Number.isFinite(y))) return;
 
-      entry.user.cursorX = Math.max(0, Math.min(1, x));
-      entry.user.cursorY = Math.max(0, Math.min(1, y));
+      if (visible) {
+        entry.user.cursorX = Math.max(0, Math.min(1, x));
+        entry.user.cursorY = Math.max(0, Math.min(1, y));
+        entry.user.hasMoved = true;
+        entry.user.isActive = true;
+        entry.user.lastMoveAt = now;
+      } else {
+        entry.user.isActive = false;
+      }
       entry.user.cursorVisible = visible;
       entry.lastCursorBroadcast = now;
 
-      this.broadcastExcept(clientId, {
+      this.broadcastExcept(socketId, {
         type: 'cursor:move',
-        userId: clientId,
+        userId: socketId,
         x: entry.user.cursorX,
         y: entry.user.cursorY,
         visible,
+        isActive: entry.user.isActive,
+        hasMoved: entry.user.hasMoved,
+        lastMoveAt: entry.user.lastMoveAt,
       });
       return;
     }
@@ -242,16 +311,20 @@ class RealtimeHub {
       const cy = Math.max(0, Math.min(1, y));
       entry.user.cursorX = cx;
       entry.user.cursorY = cy;
+      entry.user.hasMoved = true;
+      entry.user.isActive = true;
+      entry.user.lastMoveAt = now;
       entry.user.cursorVisible = true;
-      this.broadcastExcept(clientId, {
+      this.broadcastExcept(socketId, {
         type: 'cursor:click',
-        id: `clk_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
-        userId: clientId,
+        id: `clk_${now}_${crypto.randomBytes(2).toString('hex')}`,
+        userId: socketId,
+        clientId: entry.user.clientId,
         displayName: entry.user.displayName,
         color: entry.user.color,
         x: cx,
         y: cy,
-        ts: Date.now(),
+        ts: now,
       });
       return;
     }
@@ -259,28 +332,89 @@ class RealtimeHub {
     if (msg.type === 'user:identify') {
       const rawName = String(msg.displayName || '').trim().replace(/[<>\n\r]/g, '').slice(0, 32);
       const authType = msg.authType === 'telegram' || msg.authType === 'google' ? msg.authType : 'guest';
+      const rawCountry = String(msg.countryCode || '').trim().toUpperCase();
       if (rawName) {
         entry.user.displayName = rawName;
       }
       entry.user.authType = authType;
+      if (/^[A-Z]{2}$/.test(rawCountry) && rawCountry !== 'XX') {
+        entry.user.countryCode = rawCountry;
+        entry.user.countryName = COUNTRY_NAMES[rawCountry] || rawCountry;
+      }
+      if (typeof msg.clientId === 'string' && /^[a-zA-Z0-9_-]{8,64}$/.test(msg.clientId)) {
+        const nextCid = msg.clientId;
+        if (nextCid !== entry.user.clientId) {
+          for (const [oldId, oldEntry] of this.clients.entries()) {
+            if (oldId !== socketId && oldEntry.user.clientId === nextCid) {
+              this.clients.delete(oldId);
+              try {
+                oldEntry.ws.close(4000, 'replaced_by_new_tab');
+              } catch {
+                // ignore
+              }
+              this.broadcastAll({
+                type: 'user:left',
+                userId: oldId,
+                onlineCount: this.getOnlineCount(),
+              });
+            }
+          }
+          entry.user.clientId = nextCid;
+        }
+      }
+
+      // Deduplicate authenticated users with identical non-guest name+authType across tabs
+      if (authType !== 'guest' && entry.user.displayName) {
+        const authKey = `${authType}:${entry.user.displayName.toLowerCase()}`;
+        for (const [otherId, otherEntry] of this.clients.entries()) {
+          if (otherId === socketId) continue;
+          const otherKey = `${otherEntry.user.authType}:${otherEntry.user.displayName.toLowerCase()}`;
+          if (otherEntry.user.authType !== 'guest' && otherKey === authKey) {
+            this.clients.delete(otherId);
+            try {
+              otherEntry.ws.close(4000, 'replaced_by_same_account');
+            } catch {
+              // ignore
+            }
+            this.broadcastAll({
+              type: 'user:left',
+              userId: otherId,
+              onlineCount: this.getOnlineCount(),
+            });
+          }
+        }
+      }
+
       this.broadcastAll({
         type: 'user:updated',
         user: entry.user,
+      });
+      this.broadcastAll({
+        type: 'presence:count',
+        onlineCount: this.getOnlineCount(),
       });
       return;
     }
 
     if (msg.type === 'ping') {
-      this.sendJson(entry.ws, { type: 'pong', ts: Number(msg.ts) || Date.now() });
+      this.sendJson(entry.ws, { type: 'pong', ts: Number(msg.ts) || now });
     }
   }
 
   public getPublicUsers(): LivePresenceUser[] {
-    return Array.from(this.clients.values()).map((c) => c.user);
+    const byKey = new Map<string, LivePresenceUser>();
+    for (const { user } of this.clients.values()) {
+      const key = user.authType !== 'guest' ? `${user.authType}:${user.displayName.toLowerCase()}` : user.clientId;
+      const prev = byKey.get(key);
+      if (!prev || user.lastSeen >= prev.lastSeen) {
+        byKey.set(key, user);
+      }
+    }
+    return Array.from(byKey.values());
   }
 
   public getOnlineCount(): number {
-    return this.clients.size;
+    return this.getPublicUsers().length;
   }
 
   public getRecentAgentEntries(limit: number = 60): AgentStreamEntry[] {
@@ -312,6 +446,13 @@ class RealtimeHub {
       type: 'agent:entry_update',
       id,
       message,
+    });
+  }
+
+  public broadcastTunnelStatus(tunnel: unknown) {
+    this.broadcastAll({
+      type: 'tunnel:updated',
+      tunnel,
     });
   }
 

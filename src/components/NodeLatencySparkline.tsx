@@ -1,12 +1,4 @@
 import React, { useMemo } from 'react';
-import {
-  Area,
-  AreaChart,
-  ReferenceLine,
-  ResponsiveContainer,
-  Tooltip,
-  YAxis,
-} from 'recharts';
 import type { LatencyPoint, ProbeStatus } from '../types';
 
 interface Props {
@@ -17,14 +9,6 @@ interface Props {
   /** Compact sparkline for table rows; card mode renders taller chart with min/avg/last summary. */
   variant?: 'compact' | 'card';
   className?: string;
-}
-
-interface ChartDatum {
-  idx: number;
-  ts: string;
-  timeLabel: string;
-  latencyMs: number;
-  status: ProbeStatus;
 }
 
 const STAGE_LABEL: Record<ProbeStatus, string> = {
@@ -46,33 +30,8 @@ function getStrokeColor(status: ProbeStatus, latencyMs: number): string {
   if (status === 'offline') return '#C34438';
   if (latencyMs > 350) return '#C34438';
   if (status === 'handshake_ok' || status === 'tunnel_ok') return '#397A55';
-  if (status === 'reachable') return '#174A83';
   return '#174A83';
 }
-
-const CustomTooltip: React.FC<{ active?: boolean; payload?: Array<{ payload: ChartDatum }> }> = ({
-  active,
-  payload,
-}) => {
-  if (!active || !payload?.length) return null;
-  const pt = payload[0].payload;
-  const color = getStrokeColor(pt.status, pt.latencyMs);
-  return (
-    <div
-      className="px-2 py-1 rounded border text-[10px] font-mono shadow-sm pointer-events-none"
-      style={{
-        backgroundColor: '#F4EBD8',
-        borderColor: color,
-        color: '#252525',
-      }}
-    >
-      <div className="font-semibold tabular-nums" style={{ color }}>
-        {pt.status === 'offline' ? 'Offline' : `${pt.latencyMs} ms`} · {STAGE_LABEL[pt.status]}
-      </div>
-      <div className="text-[9px] text-[#252525]/65 tabular-nums">{pt.timeLabel}</div>
-    </div>
-  );
-};
 
 export const NodeLatencySparkline: React.FC<Props> = ({
   latencyMs,
@@ -83,22 +42,24 @@ export const NodeLatencySparkline: React.FC<Props> = ({
   className = '',
 }) => {
   const { data, avgMs, minMs, maxMs, singlePoint } = useMemo(() => {
-    const raw: LatencyPoint[] = Array.isArray(history) && history.length > 0
-      ? history
-      : latencyMs > 0 || probeStatus === 'offline'
-      ? [{ ts: lastChecked || '', latencyMs: Math.max(0, latencyMs), status: probeStatus }]
-      : [];
+    const raw: LatencyPoint[] =
+      Array.isArray(history) && history.length > 0
+        ? history
+        : latencyMs > 0 || probeStatus === 'offline'
+        ? [{ ts: lastChecked || '', latencyMs: Math.max(0, latencyMs), status: probeStatus }]
+        : [];
 
-    const validForStats = raw.filter((p) => p.status !== 'offline' && p.latencyMs > 0).map((p) => p.latencyMs);
-    const avg = validForStats.length > 0
-      ? Math.round(validForStats.reduce((sum, v) => sum + v, 0) / validForStats.length)
-      : null;
+    const validForStats = raw
+      .filter((p) => p.status !== 'offline' && p.latencyMs > 0)
+      .map((p) => p.latencyMs);
+    const avg =
+      validForStats.length > 0
+        ? Math.round(validForStats.reduce((sum, v) => sum + v, 0) / validForStats.length)
+        : null;
     const min = validForStats.length > 0 ? Math.min(...validForStats) : null;
     const max = validForStats.length > 0 ? Math.max(...validForStats) : null;
 
-    // Recharts needs >=2 points to draw an area slope; if there is only 1 real measurement,
-    // render a single honest marker rather than duplicating a synthetic line.
-    const mapped: ChartDatum[] = raw.map((p, idx) => ({
+    const mapped = raw.map((p, idx) => ({
       idx,
       ts: p.ts,
       timeLabel: formatClock(p.ts),
@@ -119,9 +80,9 @@ export const NodeLatencySparkline: React.FC<Props> = ({
   const gradId = `latGrad_${stroke.replace('#', '')}_${variant}`;
   const isCard = variant === 'card';
   const height = isCard ? 74 : 28;
+  const viewW = isCard ? 220 : 86;
   const widthClass = isCard ? 'w-full' : 'w-[86px]';
 
-  // Empty state (untested node, no fabricated wave)
   if (data.length === 0) {
     return (
       <div
@@ -135,9 +96,11 @@ export const NodeLatencySparkline: React.FC<Props> = ({
     );
   }
 
-  // Single real measurement state (honest point with hover tooltip via title)
   if (singlePoint) {
-    const pct = singlePoint.status === 'offline' ? 12 : Math.max(18, Math.min(88, 100 - Math.round((singlePoint.latencyMs / 500) * 80)));
+    const pct =
+      singlePoint.status === 'offline'
+        ? 12
+        : Math.max(18, Math.min(88, 100 - Math.round((singlePoint.latencyMs / 500) * 80)));
     return (
       <div className={`${widthClass} space-y-1 ${className}`}>
         <div
@@ -165,48 +128,65 @@ export const NodeLatencySparkline: React.FC<Props> = ({
     );
   }
 
+  const padX = 4;
+  const padY = 5;
   const yMax = Math.max(100, (maxMs || 100) * 1.25);
+  const innerW = viewW - padX * 2;
+  const innerH = height - padY * 2;
+
+  const points = data.map((d, i) => {
+    const x = padX + (data.length > 1 ? (i / (data.length - 1)) * innerW : innerW / 2);
+    const y = padY + innerH - Math.min(1, Math.max(0, d.latencyMs / yMax)) * innerH;
+    return { x, y, datum: d };
+  });
+
+  const linePath = points.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(' ');
+  const areaPath = `${linePath} L ${points[points.length - 1].x.toFixed(1)} ${(height - padY).toFixed(1)} L ${points[0].x.toFixed(1)} ${(height - padY).toFixed(1)} Z`;
+  const avgY = avgMs !== null ? padY + innerH - Math.min(1, Math.max(0, avgMs / yMax)) * innerH : null;
 
   return (
     <div className={`${widthClass} space-y-1 ${className}`}>
-      <div style={{ width: '100%', height }}>
-        <ResponsiveContainer width="100%" height="100%">
-          <AreaChart
-            data={data}
-            margin={{ top: 4, right: 3, bottom: 2, left: 3 }}
+      <svg
+        viewBox={`0 0 ${viewW} ${height}`}
+        className="w-full overflow-visible"
+        style={{ height }}
+        role="img"
+        aria-label={`График пинга: ${data.length} замеров`}
+      >
+        <defs>
+          <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="5%" stopColor={stroke} stopOpacity={0.28} />
+            <stop offset="95%" stopColor={stroke} stopOpacity={0.03} />
+          </linearGradient>
+        </defs>
+        {isCard && avgY !== null && (
+          <line
+            x1={padX}
+            y1={avgY}
+            x2={viewW - padX}
+            y2={avgY}
+            stroke="#174A83"
+            strokeDasharray="3 3"
+            strokeOpacity={0.4}
+            strokeWidth={1}
+          />
+        )}
+        <path d={areaPath} fill={`url(#${gradId})`} />
+        <path d={linePath} fill="none" stroke={stroke} strokeWidth={isCard ? 2 : 1.75} strokeLinejoin="round" strokeLinecap="round" />
+        {points.map((p, i) => (
+          <circle
+            key={i}
+            cx={p.x}
+            cy={p.y}
+            r={isCard ? 2.6 : 1.6}
+            fill={p.datum.status === 'offline' ? '#C34438' : stroke}
           >
-            <defs>
-              <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
-                <stop offset="5%" stopColor={stroke} stopOpacity={0.28} />
-                <stop offset="95%" stopColor={stroke} stopOpacity={0.03} />
-              </linearGradient>
-            </defs>
-            <YAxis hide domain={[0, yMax]} />
-            {avgMs !== null && isCard && (
-              <ReferenceLine
-                y={avgMs}
-                stroke="#174A83"
-                strokeDasharray="3 3"
-                strokeOpacity={0.4}
-              />
-            )}
-            <Tooltip
-              content={<CustomTooltip />}
-              cursor={{ stroke: '#174A83', strokeWidth: 1, strokeDasharray: '2 2' }}
-            />
-            <Area
-              type="monotone"
-              dataKey="latencyMs"
-              stroke={stroke}
-              strokeWidth={isCard ? 2 : 1.75}
-              fill={`url(#${gradId})`}
-              isAnimationActive={false}
-              dot={{ r: isCard ? 2.5 : 1.5, fill: stroke, strokeWidth: 0 }}
-              activeDot={{ r: isCard ? 4 : 3.5, fill: stroke, stroke: '#F4EBD8', strokeWidth: 1.5 }}
-            />
-          </AreaChart>
-        </ResponsiveContainer>
-      </div>
+            <title>
+              {p.datum.status === 'offline' ? 'Offline' : `${p.datum.latencyMs} ms`} · {STAGE_LABEL[p.datum.status]} · {p.datum.timeLabel}
+            </title>
+          </circle>
+        ))}
+      </svg>
       {isCard && (
         <div className="flex items-center justify-between font-mono text-[10px] text-[#252525]/65 tabular-nums">
           <span>min {minMs !== null ? `${minMs}ms` : '—'}</span>

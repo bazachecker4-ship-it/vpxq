@@ -402,6 +402,17 @@ export interface SchedulerStatus {
   topPoolSize?: number;
 }
 
+export interface CurationPolicy {
+  maxLatencyMs: number | null;
+  autoPruneOffline: boolean;
+  autoPruneSlow: boolean;
+  preferredCountries: string[];
+  lastCuratedAt: string | null;
+  lastCuratedSummary: string | null;
+  removedCountTotal: number;
+  addedCountTotal: number;
+}
+
 export interface TrialPreviewResponse {
   url: string;
   resolvedFormat: string;
@@ -409,6 +420,7 @@ export interface TrialPreviewResponse {
   nodeCount: number;
   tlsOkCount: number;
   ruPoolCount: number;
+  countryCode?: string;
   etag: string;
   cacheHit: boolean;
   rotationState: 'active' | 'grace-window';
@@ -469,6 +481,7 @@ export interface AgentChatMessage {
 
 export interface LivePresenceUser {
   id: string;
+  clientId?: string;
   displayName: string;
   authType: 'guest' | 'telegram' | 'google';
   countryCode: string;
@@ -477,6 +490,9 @@ export interface LivePresenceUser {
   cursorX: number;
   cursorY: number;
   cursorVisible: boolean;
+  hasMoved?: boolean;
+  isActive?: boolean;
+  lastMoveAt?: number;
   lastSeen: number;
 }
 
@@ -494,6 +510,12 @@ export interface TelegramPollingStatus {
   lastError: string | null;
   lastErrorCode?: number | null;
   tokenHint?: string | null;
+  autoStart?: boolean;
+  desiredActive?: boolean;
+  watchdogActive?: boolean;
+  independentMode?: boolean;
+  nextRetryAt?: string | null;
+  retryAttempts?: number;
 }
 
 export interface TelegramStatus {
@@ -502,9 +524,28 @@ export interface TelegramStatus {
   botUsername: string | null;
   botUrl: string | null;
   authEnabled: boolean;
+  deepLinkAuthEnabled?: boolean;
+  menuButtonSynced?: boolean;
   polling: TelegramPollingStatus;
   siteUrl: string;
   commands: Array<{ command: string; description: string }>;
+}
+
+export interface PublicTunnelStatus {
+  provider: 'localtunnel' | 'localhost.run' | 'native-fallback';
+  requestedSubdomain?: string;
+  exactSubdomain?: boolean;
+  verified?: boolean;
+  verifiedAt?: string | null;
+  tunnelPassword?: string | null;
+  active: boolean;
+  connecting: boolean;
+  url: string | null;
+  startedAt: string | null;
+  lastConnectedAt: string | null;
+  reconnectCount: number;
+  lastError: string | null;
+  localPort: number;
 }
 
 export interface TelegramSessionUser {
@@ -533,11 +574,18 @@ export interface TelegramWebApp {
   isExpanded?: boolean;
   viewportHeight?: number;
   viewportStableHeight?: number;
+  safeAreaInset?: { top?: number; bottom?: number; left?: number; right?: number };
+  contentSafeAreaInset?: { top?: number; bottom?: number; left?: number; right?: number };
   ready?: () => void;
   expand?: () => void;
   close?: () => void;
   setHeaderColor?: (color: string) => void;
   setBackgroundColor?: (color: string) => void;
+  setBottomBarColor?: (color: string) => void;
+  disableVerticalSwipes?: () => void;
+  enableClosingConfirmation?: () => void;
+  onEvent?: (event: string, cb: () => void) => void;
+  offEvent?: (event: string, cb: () => void) => void;
   openTelegramLink?: (url: string) => void;
   BackButton?: {
     isVisible?: boolean;

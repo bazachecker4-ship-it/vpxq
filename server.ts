@@ -18,7 +18,10 @@ import { storage } from './src/server/storage.ts';
 import {
   botManager,
   callTelegramApi,
+  checkPendingBotLogin,
+  createPendingBotLogin,
   getTelegramPublicStatus,
+  isTelegramConfigured,
   issueTelegramSessionToken,
   redeemTelegramLinkCode,
   sendTelegramMessage,
@@ -32,14 +35,17 @@ import {
   getBaseUrlFromRequest,
   getCurrentTrialInfo,
   isRuWhitelistNode,
+  registerTunnelUrlProvider,
   validateTrialToken,
 } from './src/server/trial.ts';
 import { backgroundScheduler } from './src/server/scheduler.ts';
+import { tunnelManager } from './src/server/tunnel.ts';
 import { workerPool } from './src/server/workerPool.ts';
 import { executeMiniBrowserProbe } from './src/server/miniBrowserProber.ts';
 import type { QuarantineItem, Source, SourceRun, VpnNode } from './src/types/index.ts';
 
 dotenv.config();
+registerTunnelUrlProvider(() => tunnelManager.getPublicUrl());
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -58,9 +64,25 @@ app.use((req, res, next) => {
   next();
 });
 
-const apiLimiter = createRateLimiter(120, 60_000);
-const expensiveLimiter = createRateLimiter(20, 60_000);
-const subLimiter = createRateLimiter(60, 60_000);
+const LIGHT_API_PATHS = new Set([
+  '/health',
+  '/public/ping',
+  '/public/overview',
+  '/public/telegram/status',
+  '/public/curation-policy',
+  '/public/trial',
+  '/public/trial/preview',
+  '/public/sources-catalog',
+  '/public/worker-pool/telemetry',
+  '/public/qr',
+]);
+
+const apiLimiter = createRateLimiter(600, 60_000, {
+  skip: (req) =>
+    LIGHT_API_PATHS.has(req.path) || req.path.startsWith('/auth/telegram/poll/'),
+});
+const expensiveLimiter = createRateLimiter(60, 60_000);
+const subLimiter = createRateLimiter(300, 60_000);
 
 app.use('/api', apiLimiter);
 
@@ -148,6 +170,7 @@ const UpdateSettingsSchema = z.object({
 
 app.get('/api/health', (req: Request, res: Response) => {
   const sched = backgroundScheduler.getStatus();
+  const tg = botManager.getStatus();
   res.json({
     status: 'ok',
     timestamp: new Date().toISOString(),
@@ -157,7 +180,16 @@ app.get('/api/health', (req: Request, res: Response) => {
     onlineVisitors: realtimeHub.getOnlineCount(),
     runtimeMode: 'single-container-preview',
     backgroundWorkersConfigured: sched.active,
+    daemon: {
+      independentBackground: true,
+      schedulerActive: sched.active,
+      botAutoStart: Boolean(tg.autoStart),
+      botDesiredActive: Boolean(tg.desiredActive),
+      botWatchdogActive: Boolean(tg.watchdogActive),
+      botActive: tg.active,
+    },
     scheduler: sched,
+    tunnel: tunnelManager.getStatus(),
     persistenceMode: 'firebase-firestore-client',
   });
 });
@@ -212,12 +244,15 @@ app.get('/api/public/overview', async (req: Request, res: Response) => {
     res.json({
       country: geo,
       trial,
+      liveSubUrl: `${baseUrl}/sub/live`,
+      curationPolicy: storage.curationPolicy,
       servers,
       metrics: storage.getDashboardMetrics(),
       scheduler: backgroundScheduler.getStatus(),
       onlineVisitors: realtimeHub.getOnlineCount(),
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
       telegram: getTelegramPublicStatus(baseUrl),
+      tunnel: tunnelManager.getStatus(),
       catalogCounts: {
         total: ALL_REAL_SOURCES.length,
         global: GLOBAL_GITHUB_SOURCES.length,
@@ -229,6 +264,15 @@ app.get('/api/public/overview', async (req: Request, res: Response) => {
   } catch (err: any) {
     res.status(500).json({ error: err?.message || 'Failed to build public overview.' });
   }
+});
+
+// Public read-only AI curation policy & counters
+app.get('/api/public/curation-policy', (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({
+    policy: storage.curationPolicy,
+    metrics: storage.getDashboardMetrics(),
+  });
 });
 
 // Public catalog of all 66 verified real GitHub sources (33 Global + 33 Russia/Whitelist)
@@ -265,37 +309,108 @@ app.get('/api/public/trial', async (req: Request, res: Response) => {
   }
 });
 
-// Dynamic QR generator scoped strictly to this server's trial links
+// Dynamic QR generator scoped strictly to this server's subscription links
 app.get('/api/public/qr', subLimiter, async (req: Request, res: Response) => {
   const text = String(req.query.text || '').trim();
-  if (!text || text.length > 1024 || !text.includes('/sub/trial/')) {
-    res.status(400).json({ error: 'Only NEXUS trial URLs are supported for public QR.' });
+  const allowedSubPath =
+    text.includes('/sub/trial/') || text.includes('/sub/live') || text.includes('/sub/auto');
+  if (!text || text.length > 1024 || !allowedSubPath) {
+    res.status(400).json({ error: 'Only NEXUS subscription URLs are supported for public QR.' });
     return;
   }
   try {
     const qrDataUrl = await generateQrDataUrl(text);
+    res.setHeader('Cache-Control', 'public, max-age=120');
     res.json({ qrDataUrl });
   } catch (err: any) {
     res.status(500).json({ error: err?.message || 'QR generation failed.' });
   }
 });
 
-// Public trial subscription preview & header diagnostics endpoint
+function resolveRequestCountry(req: Request): string {
+  const explicit = String(req.query.country || '').trim().toUpperCase();
+  if (explicit && explicit !== 'AUTO') {
+    if (explicit === 'ALL') return 'ALL';
+    if (/^[A-Z]{2}$/.test(explicit)) return explicit;
+  }
+  const geo = detectClientCountryFromHeaders(req.headers);
+  return geo.countryCode && geo.countryCode !== 'UNK' ? geo.countryCode : 'ALL';
+}
+
+// Public trial/live subscription preview & header diagnostics endpoint
 app.get('/api/public/trial/preview', subLimiter, async (req: Request, res: Response) => {
   try {
     const baseUrl = getBaseUrlFromRequest(req.get('host'), req.protocol);
+    const maxMsRaw = Number(req.query.maxMs);
+    const isLive = req.query.mode === 'live' || req.query.live === '1';
     const preview = await buildTrialPreviewResponse(baseUrl, String(req.get('user-agent') || ''), {
       format: String(req.query.format || 'auto'),
-      pool: String(req.query.pool || 'smart_ru'),
+      pool: String(req.query.pool || 'smart_country'),
+      country: resolveRequestCountry(req),
       proto: String(req.query.proto || 'all'),
       client: String(req.query.client || 'auto'),
       limit: Number(req.query.limit) || 30,
+      maxMs: Number.isFinite(maxMsRaw) && maxMsRaw > 0 ? maxMsRaw : undefined,
       name: String(req.query.name || ''),
+      isLive,
     });
     res.setHeader('Cache-Control', 'no-store');
     res.json(preview);
   } catch (err: any) {
     res.status(500).json({ error: err?.message || 'Failed to build subscription preview.' });
+  }
+});
+
+// Direct subscription content for browser copy/download (works even behind cookie-gated preview proxies)
+app.get('/api/public/trial/content', subLimiter, (req: Request, res: Response) => {
+  try {
+    const requestedFormat = String(req.query.format || 'auto');
+    const ua = String(req.get('user-agent') || '');
+    const pool = String(req.query.pool || 'smart_country');
+    const country = resolveRequestCountry(req);
+    const proto = String(req.query.proto || 'all');
+    const client = String(req.query.client || 'auto');
+    const limit = Number(req.query.limit) || 30;
+    const maxMsRaw = Number(req.query.maxMs);
+    const name = String(req.query.name || '');
+
+    const result = buildTrialSubscriptionPayload(requestedFormat, ua, {
+      pool,
+      country,
+      proto,
+      client,
+      limit,
+      maxMs: Number.isFinite(maxMsRaw) && maxMsRaw > 0 ? maxMsRaw : undefined,
+      name,
+      isLive: req.query.mode === 'live' || req.query.live === '1',
+    });
+    const decodedText =
+      result.resolvedFormat === 'base64' || result.resolvedFormat === 'shadowrocket'
+        ? Buffer.from(result.data, 'base64').toString('utf8')
+        : result.data;
+    const ext =
+      result.resolvedFormat === 'clash'
+        ? 'yaml'
+        : result.resolvedFormat === 'sing-box'
+        ? 'json'
+        : 'txt';
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      data: result.data,
+      decodedText,
+      contentType: result.contentType,
+      resolvedFormat: result.resolvedFormat,
+      countryCode: result.countryCode,
+      filename: `nexus-sub-${result.countryCode.toLowerCase()}-${pool}.${ext}`,
+      nodeCount: result.nodeCount,
+      tlsOkCount: result.tlsOkCount,
+      ruPoolCount: result.ruPoolCount,
+      etag: result.etag,
+      fallbackApplied: result.headers['X-Nexus-Fallback-Applied'] || null,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Failed to export subscription content.' });
   }
 });
 
@@ -417,6 +532,7 @@ app.post('/api/public/bandwidth-probe', expensiveLimiter, async (req: Request, r
 
 // Public Worker Pool Telemetry & Queue Status
 app.get('/api/public/worker-pool/telemetry', (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'public, max-age=5');
   res.json({
     status: workerPool.getStatus(),
     scheduler: backgroundScheduler.getStatus(),
@@ -507,28 +623,32 @@ app.post('/api/public/mini-browser/probe', expensiveLimiter, async (req: Request
   }
 });
 
-function handleTrialSubscriptionRequest(req: Request, res: Response, isHead: boolean) {
-  const token = String(req.params.token || '');
-  const validation = validateTrialToken(token);
-  if (!validation.valid) {
-    res.status(403).send('Trial subscription token expired or invalid. Refresh the home page to get the active 30-minute link.');
-    return;
-  }
+function sendBuiltSubscription(
+  req: Request,
+  res: Response,
+  isHead: boolean,
+  options: { isLive: boolean; bucket?: number; rotationState: 'active' | 'grace-window' | 'live' }
+) {
   const format = String(req.query.format || '');
   const proto = String(req.query.proto || '');
-  const pool = String(req.query.pool || '');
+  const pool = String(req.query.pool || 'smart_country');
+  const country = resolveRequestCountry(req);
   const client = String(req.query.client || '');
   const limit = Number(req.query.limit) || undefined;
+  const maxMsRaw = Number(req.query.maxMs);
   const name = String(req.query.name || '');
   const ua = String(req.get('user-agent') || '');
 
   const result = buildTrialSubscriptionPayload(format, ua, {
     proto,
     pool,
+    country,
     client,
     limit,
+    maxMs: Number.isFinite(maxMsRaw) && maxMsRaw > 0 ? maxMsRaw : undefined,
     name,
-    bucket: validation.bucket,
+    bucket: options.bucket,
+    isLive: options.isLive,
   });
 
   for (const [k, v] of Object.entries(result.headers)) {
@@ -536,7 +656,7 @@ function handleTrialSubscriptionRequest(req: Request, res: Response, isHead: boo
   }
   res.setHeader('ETag', result.etag);
   res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('X-Nexus-Rotation-State', validation.rotationState);
+  res.setHeader('X-Nexus-Rotation-State', options.rotationState);
   res.setHeader('X-Nexus-Cache', result.cacheHit ? 'HIT' : 'MISS');
   res.setHeader('Content-Type', result.contentType);
 
@@ -553,7 +673,35 @@ function handleTrialSubscriptionRequest(req: Request, res: Response, isHead: boo
   res.send(result.data);
 }
 
-// Public rotating 30-min trial subscription delivery endpoint (GET & HEAD, ETag/304, smart_ru default, 5m grace)
+function handleTrialSubscriptionRequest(req: Request, res: Response, isHead: boolean) {
+  const token = String(req.params.token || '');
+  const validation = validateTrialToken(token);
+  if (!validation.valid) {
+    res.status(403).send('Trial subscription token expired or invalid. Refresh the home page to get the active 30-minute link.');
+    return;
+  }
+  sendBuiltSubscription(req, res, isHead, {
+    isLive: false,
+    bucket: validation.bucket,
+    rotationState: validation.rotationState === 'grace-window' ? 'grace-window' : 'active',
+  });
+}
+
+// Permanent direct-to-config live subscription endpoint (auto-detects country & client format, AI-curated pool)
+app.head('/sub/live', subLimiter, (req: Request, res: Response) => {
+  sendBuiltSubscription(req, res, true, { isLive: true, rotationState: 'live' });
+});
+app.get('/sub/live', subLimiter, (req: Request, res: Response) => {
+  sendBuiltSubscription(req, res, false, { isLive: true, rotationState: 'live' });
+});
+app.head('/sub/auto', subLimiter, (req: Request, res: Response) => {
+  sendBuiltSubscription(req, res, true, { isLive: true, rotationState: 'live' });
+});
+app.get('/sub/auto', subLimiter, (req: Request, res: Response) => {
+  sendBuiltSubscription(req, res, false, { isLive: true, rotationState: 'live' });
+});
+
+// Public rotating 30-min trial subscription delivery endpoint (GET & HEAD, ETag/304, smart_country default, 5m grace)
 app.head('/sub/trial/:token', subLimiter, (req: Request, res: Response) => {
   handleTrialSubscriptionRequest(req, res, true);
 });
@@ -562,7 +710,7 @@ app.get('/sub/trial/:token', subLimiter, (req: Request, res: Response) => {
 });
 
 // Public streaming Gemini AI agent chat (tool-calling, multi-turn session, rate-limited)
-const publicAiLimiter = createRateLimiter(15, 60_000);
+const publicAiLimiter = createRateLimiter(30, 60_000);
 const PublicChatSchema = z.object({
   prompt: z.string().min(1).max(1200),
   sessionId: z.string().regex(/^[a-zA-Z0-9_-]{8,64}$/).optional(),
@@ -639,7 +787,34 @@ app.post('/api/public/ai/recommend', publicAiLimiter, async (req: Request, res: 
 // ==========================================
 app.get('/api/public/telegram/status', (req: Request, res: Response) => {
   const baseUrl = getBaseUrlFromRequest(req.get('host'), req.protocol);
-  res.json(getTelegramPublicStatus(baseUrl));
+  res.json({
+    ...getTelegramPublicStatus(baseUrl),
+    tunnel: tunnelManager.getStatus(),
+  });
+});
+
+app.post('/api/public/tunnel/restart', expensiveLimiter, async (req: Request, res: Response) => {
+  try {
+    const rawProvider = req.body?.provider;
+    const preferred =
+      rawProvider === 'localhost.run' || rawProvider === 'localtunnel' ? rawProvider : undefined;
+    const tunnel = await tunnelManager.restart(preferred);
+    const baseUrl = getBaseUrlFromRequest(req.get('host'), req.protocol);
+    const trial = await getCurrentTrialInfo(baseUrl);
+    if (tunnel.active) {
+      void botManager.syncMenuButton(true);
+    }
+    realtimeHub.broadcastTunnelStatus(tunnel);
+    res.json({
+      tunnel,
+      baseUrl,
+      trial,
+      liveSubUrl: `${baseUrl}/sub/live`,
+      telegram: getTelegramPublicStatus(baseUrl),
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Не удалось перезапустить внешний туннель.' });
+  }
 });
 
 // Authenticate via Telegram Login Widget payload, WebApp initData, or 6-digit /link code
@@ -697,6 +872,51 @@ app.post('/api/auth/telegram', expensiveLimiter, (req: Request, res: Response) =
   }
 });
 
+// Deep-link one-click login via Telegram bot (/start login_<nonce>)
+app.post('/api/auth/telegram/request', expensiveLimiter, (_req: Request, res: Response) => {
+  const created = createPendingBotLogin();
+  const polling = botManager.getStatus();
+  res.json({
+    nonce: created.nonce,
+    expiresAt: created.expiresAt,
+    deepLink: created.deepLink,
+    botUsername: created.botUsername,
+    configured: isTelegramConfigured(),
+    pollingActive: polling.active,
+    tokenError: polling.lastError || null,
+    tokenHint: polling.tokenHint || null,
+    lastErrorCode: polling.lastErrorCode ?? null,
+    tunnelUrl: tunnelManager.getPublicUrl(),
+  });
+});
+
+app.get('/api/auth/telegram/poll/:nonce', (req: Request, res: Response) => {
+  const nonce = String(req.params.nonce || '').trim();
+  if (!/^[A-Za-z0-9_-]{8,32}$/.test(nonce)) {
+    res.status(400).json({ status: 'expired' });
+    return;
+  }
+  const result = checkPendingBotLogin(nonce);
+  if (result.status === 'approved') {
+    const displayName = result.user.last_name
+      ? `${result.user.first_name} ${result.user.last_name}`
+      : result.user.first_name;
+    res.json({
+      status: 'approved',
+      user: {
+        uid: `tg_${result.user.id}`,
+        tgId: result.user.id,
+        displayName,
+        username: result.user.username || '',
+        photoUrl: result.user.photo_url || '',
+        sessionToken: result.sessionToken,
+      },
+    });
+    return;
+  }
+  res.json(result);
+});
+
 // Webhook mode is disabled — bot runs exclusively via Long Polling (getUpdates)
 app.post('/api/telegram/webhook', (_req: Request, res: Response) => {
   res.status(410).json({
@@ -729,6 +949,15 @@ app.post('/api/telegram/polling/start', requireAdmin, expensiveLimiter, async (_
 app.post('/api/telegram/polling/stop', requireAdmin, (_req: Request, res: Response) => {
   const polling = botManager.stop();
   res.json({ polling });
+});
+
+app.post('/api/telegram/sync-commands', requireAdmin, expensiveLimiter, async (_req: Request, res: Response) => {
+  try {
+    const result = await botManager.syncCommandsAndMenu();
+    res.status(result.ok ? 200 : 400).json(result);
+  } catch (err: any) {
+    res.status(503).json({ ok: false, error: err?.message || 'Failed to sync Telegram commands.' });
+  }
 });
 
 const TelegramTestSchema = z.object({
@@ -1249,12 +1478,187 @@ async function startServer() {
   const isProduction = process.env.NODE_ENV === 'production';
 
   if (!isProduction) {
-    const { createServer: createViteServer } = await import('vite');
+    const distDir = path.resolve(__dirname, 'dist');
+    const distIndexHtmlPath = path.join(distDir, 'index.html');
+    const distAssetsDir = path.join(distDir, 'assets');
+
+    const getMaxClientSourceMtime = (): number => {
+      let maxMtime = 0;
+      for (const rel of ['index.html', 'package.json', 'vite.config.ts']) {
+        try {
+          const st = fs.statSync(path.resolve(__dirname, rel));
+          if (st.mtimeMs > maxMtime) maxMtime = st.mtimeMs;
+        } catch {
+          // ignore missing file
+        }
+      }
+      const walkSrc = (dir: string) => {
+        let entries: fs.Dirent[] = [];
+        try {
+          entries = fs.readdirSync(dir, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        for (const entry of entries) {
+          if (entry.name === 'server' || entry.name === 'node_modules') continue;
+          const full = path.join(dir, entry.name);
+          if (entry.isDirectory()) {
+            walkSrc(full);
+          } else {
+            try {
+              const st = fs.statSync(full);
+              if (st.mtimeMs > maxMtime) maxMtime = st.mtimeMs;
+            } catch {
+              // ignore
+            }
+          }
+        }
+      };
+      walkSrc(path.resolve(__dirname, 'src'));
+      return maxMtime;
+    };
+
+    const { createServer: createViteServer, build: viteBuild } = await import('vite');
+
+    let useDistInDev = false;
+    try {
+      let distMtime = 0;
+      if (fs.existsSync(distIndexHtmlPath)) {
+        distMtime = fs.statSync(distIndexHtmlPath).mtimeMs;
+      }
+      const srcMtime = getMaxClientSourceMtime();
+      if (!distMtime || srcMtime > distMtime + 50) {
+        await viteBuild({ logLevel: 'warn' });
+      }
+      useDistInDev = fs.existsSync(distIndexHtmlPath) && fs.existsSync(distAssetsDir);
+    } catch (err) {
+      console.warn('[NEXUS] Pre-bundling dev assets failed, falling back to Vite dev middleware:', err);
+      useDistInDev = false;
+    }
+
+    const devBootTag = Date.now().toString(36);
+    const devBase = `/__b/${devBootTag}/`;
+    const viteClientShim = `const sheetsMap = new Map();
+export function updateStyle(id, content) {
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    style.textContent = content;
+    document.head.appendChild(style);
+  } else if (style.textContent !== content) {
+    style.textContent = content;
+  }
+  sheetsMap.set(id, style);
+}
+export function removeStyle(id) {
+  const style = sheetsMap.get(id);
+  if (style) {
+    style.remove();
+    sheetsMap.delete(id);
+  }
+}
+export function createHotContext() {
+  const noop = () => {};
+  return { data: {}, accept: noop, acceptExports: noop, dispose: noop, prune: noop, invalidate: noop, on: noop, off: noop, send: noop };
+}
+export function injectQuery(url, queryToInject) {
+  if (url[0] !== '.' && url[0] !== '/') return url;
+  const pathname = url.replace(/[?#].*$/, '');
+  const { search, hash } = new URL(url, 'http://vite.dev');
+  return pathname + '?' + queryToInject + (search ? '&' + search.slice(1) : '') + (hash || '');
+}
+export class ErrorOverlay {}
+`;
+
+    // Serve a lightweight no-HMR /@vite/client shim so Vite 8 never attempts a WebSocket
+    // connection to unexposed port 24678 ("WebSocket closed without opened.")
+    const sendViteClientShim = (_req: Request, res: Response) => {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'public, max-age=86400, immutable');
+      res.send(viteClientShim);
+    };
+    app.get(`${devBase}@vite/client`, sendViteClientShim);
+    app.get('/@vite/client', sendViteClientShim);
+
+    if (useDistInDev) {
+      app.use(
+        '/assets',
+        express.static(distAssetsDir, {
+          immutable: true,
+          maxAge: '365d',
+          fallthrough: false,
+        })
+      );
+      app.use('/assets', (_err: unknown, _req: Request, res: Response, _next: express.NextFunction) => {
+        res.status(404);
+        res.setHeader('Cache-Control', 'no-store');
+        res.send('Not Found');
+      });
+    }
+
+    // Force browser disk/memory caching on boot-scoped Vite dev modules if fallback is used
+    app.use((req, res, next) => {
+      if (req.method === 'GET' && req.url.startsWith(devBase)) {
+        const immutableHeader = 'public, max-age=86400, immutable';
+        const origSetHeader = res.setHeader.bind(res);
+        res.setHeader = (name: string, value: number | string | readonly string[]) => {
+          if (String(name).toLowerCase() === 'cache-control') {
+            return origSetHeader(name, res.statusCode >= 400 ? 'no-store' : immutableHeader);
+          }
+          return origSetHeader(name, value as string);
+        };
+        const origWriteHead = res.writeHead.bind(res);
+        res.writeHead = ((statusCode: number, ...rest: unknown[]) => {
+          origSetHeader('Cache-Control', statusCode >= 400 ? 'no-store' : immutableHeader);
+          return (origWriteHead as (...args: unknown[]) => Response)(statusCode, ...rest);
+        }) as typeof res.writeHead;
+        origSetHeader('Cache-Control', immutableHeader);
+      }
+      next();
+    });
+
     const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
+      base: devBase,
+      server: { middlewareMode: true, hmr: false, ws: false, allowedHosts: true },
+      appType: 'custom',
     });
     app.use(vite.middlewares);
+
+    let cachedDistHtml: string | null = useDistInDev ? fs.readFileSync(distIndexHtmlPath, 'utf8') : null;
+    let cachedTransformedHtml: string | null = null;
+    app.get('*', async (req: Request, res: Response, next) => {
+      if (req.path.startsWith('/api/') || req.path.startsWith('/sub/')) {
+        next();
+        return;
+      }
+      if (req.originalUrl.startsWith(devBase) || req.originalUrl.startsWith('/assets/')) {
+        res.status(404);
+        res.setHeader('Cache-Control', 'no-store');
+        res.send('Not Found');
+        return;
+      }
+      try {
+        if (cachedDistHtml) {
+          res.status(200);
+          res.setHeader('Content-Type', 'text/html; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-store');
+          res.send(cachedDistHtml);
+          return;
+        }
+        if (!cachedTransformedHtml) {
+          const rawHtml = fs.readFileSync(path.resolve(__dirname, 'index.html'), 'utf8');
+          cachedTransformedHtml = await vite.transformIndexHtml(req.originalUrl, rawHtml);
+        }
+        res.status(200);
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        res.send(cachedTransformedHtml);
+      } catch (err) {
+        next(err);
+      }
+    });
   } else {
     const distPath = path.resolve(__dirname, 'dist');
     if (fs.existsSync(distPath)) {
@@ -1305,16 +1709,26 @@ async function startServer() {
     },
   });
 
-  if (process.env.TELEGRAM_BOT_TOKEN?.trim()) {
-    void botManager.start();
-  }
+  // Always start Telegram bot daemon with self-healing watchdog (independent of connected users)
+  botManager.enableAlwaysOn();
 
-  // Start Stage 1 in-container background scheduler cleanly
+  // Start automatic LocalTunnel (subdomain: nexusvpn) with end-to-end health verification
+  tunnelManager.setOnUrlChanged(() => {
+    void botManager.syncMenuButton(true);
+    realtimeHub.broadcastTunnelStatus(tunnelManager.getStatus());
+  });
+  tunnelManager.setOnStatusChanged((status) => {
+    realtimeHub.broadcastTunnelStatus(status);
+  });
+  tunnelManager.enable(PORT);
+
+  // Start Stage 1 in-container background scheduler cleanly (independent of connected users)
   backgroundScheduler.start();
 
   const shutdown = () => {
     backgroundScheduler.stop();
-    botManager.stop();
+    botManager.shutdown();
+    tunnelManager.shutdown();
     realtimeHub.dispose();
     httpServer.close(() => process.exit(0));
     setTimeout(() => process.exit(0), 2000).unref();
@@ -1364,6 +1778,43 @@ async function startServer() {
         },
       }
     );
+
+    // Immediately probe up to 8 freshly loaded nodes so TLS OK / verified counts populate quickly
+    const warmupNodes = Array.from(storage.nodes.values())
+      .filter((n) => n.probeStatus === 'untested')
+      .slice(0, 8);
+    if (warmupNodes.length > 0) {
+      let tlsOk = 0;
+      let tcpOk = 0;
+      let offCount = 0;
+      const probeSettled = await workerPool.mapConcurrent(
+        warmupNodes,
+        async (node) => {
+          const pr = await probeNode(node);
+          const updated = updateNodeWithProbe(node, pr);
+          storage.nodes.set(updated.id, updated);
+          return updated;
+        },
+        {
+          priority: 'background',
+          labelPrefix: 'warmup-probe',
+          getHostKey: (n) => n.hostname,
+        }
+      );
+      for (const r of probeSettled) {
+        if (!r.ok) continue;
+        if (r.value.probeStatus === 'handshake_ok' || r.value.probeStatus === 'tunnel_ok') tlsOk++;
+        else if (r.value.probeStatus === 'reachable') tcpOk++;
+        else if (r.value.probeStatus === 'offline') offCount++;
+      }
+      storage.markPoolMutated();
+      realtimeHub.pushAgentEntry({
+        kind: 'result',
+        agent: 'PROBE',
+        title: `Первичная проверка ${warmupNodes.length} узлов завершена`,
+        message: `TLS OK: ${tlsOk} · TCP OK: ${tcpOk} · Offline: ${offCount}.`,
+      });
+    }
   }, 1500);
 }
 

@@ -1,5 +1,4 @@
-import React, { useEffect, useRef } from 'react';
-import { annotate } from 'rough-notation';
+import React from 'react';
 
 type NotationType = 'underline' | 'box' | 'circle' | 'highlight' | 'strike-through' | 'bracket';
 
@@ -22,49 +21,51 @@ export const HandNotation: React.FC<Props> = ({
   type = 'underline',
   color = '#174A83',
   strokeWidth = 1.8,
-  padding = 3,
-  iterations = 2,
-  brackets,
-  multiline = true,
   show = true,
-  delayMs = 120,
   className = '',
 }) => {
-  const ref = useRef<HTMLSpanElement | null>(null);
+  if (!show) {
+    return <span className={`inline-block ${className}`}>{children}</span>;
+  }
 
-  useEffect(() => {
-    const el = ref.current;
-    if (!el || !show) return;
+  if (type === 'highlight') {
+    return (
+      <span
+        className={`inline-block rounded-sm px-1.5 py-0.5 ${className}`}
+        style={{ backgroundColor: color }}
+      >
+        {children}
+      </span>
+    );
+  }
 
-    const prefersReduced =
-      typeof window !== 'undefined' &&
-      window.matchMedia &&
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (type === 'circle' || type === 'box') {
+    return (
+      <span
+        className={`inline-block px-2 py-0.5 border-dashed ${type === 'circle' ? 'rounded-full' : 'rounded'} ${className}`}
+        style={{ borderColor: color, borderWidth: Math.max(1, strokeWidth) }}
+      >
+        {children}
+      </span>
+    );
+  }
 
-    const annotation = annotate(el, {
-      type,
-      color,
-      strokeWidth,
-      padding,
-      iterations,
-      brackets,
-      multiline,
-      animate: !prefersReduced,
-      animationDuration: prefersReduced ? 0 : 620,
-    });
-
-    const timer = window.setTimeout(() => {
-      annotation.show();
-    }, delayMs);
-
-    return () => {
-      window.clearTimeout(timer);
-      annotation.remove();
-    };
-  }, [type, color, strokeWidth, iterations, multiline, show, delayMs, JSON.stringify(padding), JSON.stringify(brackets)]);
+  if (type === 'strike-through') {
+    return (
+      <span
+        className={`inline-block line-through ${className}`}
+        style={{ textDecorationColor: color, textDecorationThickness: Math.max(1, strokeWidth) }}
+      >
+        {children}
+      </span>
+    );
+  }
 
   return (
-    <span ref={ref} className={`inline-block ${className}`}>
+    <span
+      className={`inline-block underline decoration-wavy underline-offset-4 ${className}`}
+      style={{ textDecorationColor: color, textDecorationThickness: Math.max(1, strokeWidth) }}
+    >
       {children}
     </span>
   );

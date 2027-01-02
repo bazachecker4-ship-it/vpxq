@@ -1,6 +1,7 @@
 import type {
   Agent,
   AuditLog,
+  CurationPolicy,
   FamilyProfile,
   MonitoringEvent,
   QuarantineItem,
@@ -44,6 +45,7 @@ export class NexusStorage {
   private cachedTop30Version = -1;
   private cachedTop30All: VpnNode[] = [];
   private cachedTop30Ru: VpnNode[] = [];
+  public curationPolicy: CurationPolicy;
 
   private sseClients: Set<(data: string) => void> = new Set();
 
@@ -66,12 +68,81 @@ export class NexusStorage {
       updatedAt: new Date().toISOString(),
     };
 
+    this.curationPolicy = {
+      maxLatencyMs: 900,
+      autoPruneOffline: true,
+      autoPruneSlow: true,
+      preferredCountries: [],
+      lastCuratedAt: null,
+      lastCuratedSummary: null,
+      removedCountTotal: 0,
+      addedCountTotal: 0,
+    };
+
     this.initializeAgents();
     this.initializeRealSources();
   }
 
   public markPoolMutated() {
     this.poolVersion += 1;
+  }
+
+  /**
+   * Removes dead/offline nodes and optionally nodes slower than maxLatencyMs.
+   * Used by both the AI Agent and the background self-healing scheduler.
+   */
+  public pruneBadNodes(options: {
+    removeOffline?: boolean;
+    maxLatencyMs?: number | null;
+    countryCode?: string;
+    actor?: string;
+  } = {}): { removedOffline: number; removedSlow: number; totalRemoved: number; remaining: number } {
+    const removeOffline = options.removeOffline !== false;
+    const maxLat =
+      typeof options.maxLatencyMs === 'number' && options.maxLatencyMs > 0
+        ? options.maxLatencyMs
+        : this.curationPolicy.autoPruneSlow
+        ? this.curationPolicy.maxLatencyMs
+        : null;
+    const targetCountry = (options.countryCode || '').trim().toUpperCase();
+
+    let removedOffline = 0;
+    let removedSlow = 0;
+
+    for (const [id, n] of this.nodes.entries()) {
+      if (targetCountry && targetCountry !== 'ALL' && (n.countryCode || '').toUpperCase() !== targetCountry) {
+        continue;
+      }
+      if (removeOffline && n.probeStatus === 'offline') {
+        this.nodes.delete(id);
+        removedOffline++;
+        continue;
+      }
+      if (
+        maxLat !== null &&
+        n.probeStatus !== 'untested' &&
+        n.latencyMs > 0 &&
+        n.latencyMs > maxLat
+      ) {
+        this.nodes.delete(id);
+        removedSlow++;
+      }
+    }
+
+    const totalRemoved = removedOffline + removedSlow;
+    if (totalRemoved > 0) {
+      this.curationPolicy.removedCountTotal += totalRemoved;
+      this.curationPolicy.lastCuratedAt = new Date().toISOString();
+      this.curationPolicy.lastCuratedSummary = `${options.actor || 'AI'}: удалено ${totalRemoved} (offline: ${removedOffline}, >${maxLat ?? '—'}ms: ${removedSlow})`;
+      this.markPoolMutated();
+    }
+
+    return {
+      removedOffline,
+      removedSlow,
+      totalRemoved,
+      remaining: this.nodes.size,
+    };
   }
 
   public isNodeRuWhitelist(node: VpnNode): boolean {
@@ -91,7 +162,9 @@ export class NexusStorage {
   }
 
   private rebuildTop30Indexes() {
-    const usable = Array.from(this.nodes.values()).filter((n) => n.probeStatus !== 'offline');
+    const usable = Array.from(this.nodes.values()).filter(
+      (n) => n.probeStatus !== 'offline' && Boolean(n.rawConfig) && Boolean(n.hostname) && n.port >= 1 && n.port <= 65535
+    );
 
     const statusWeight = (s: VpnNode['probeStatus']) =>
       s === 'tunnel_ok' ? 4 : s === 'handshake_ok' ? 3 : s === 'reachable' ? 2 : 1;

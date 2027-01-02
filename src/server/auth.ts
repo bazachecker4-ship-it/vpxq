@@ -194,25 +194,47 @@ export async function requireAdmin(req: Request, res: Response, next: NextFuncti
   });
 }
 
-// Simple sliding-window in-memory rate limiter
-export function createRateLimiter(maxRequests: number, windowMs: number) {
+export interface RateLimiterOptions {
+  skip?: (req: Request) => boolean;
+  message?: string;
+}
+
+// Sliding-window in-memory rate limiter with proxy-safe headers and optional exemptions
+export function createRateLimiter(
+  maxRequests: number,
+  windowMs: number,
+  options: RateLimiterOptions = {}
+) {
   const buckets = new Map<string, number[]>();
 
   return (req: Request, res: Response, next: NextFunction) => {
-    const key = (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() || req.ip || 'unknown';
+    if (req.method === 'OPTIONS' || options.skip?.(req)) {
+      next();
+      return;
+    }
+
+    const fwd = req.headers['x-forwarded-for'];
+    const firstFwd = Array.isArray(fwd) ? fwd[0] : fwd?.split(',')[0];
+    const key = (firstFwd || req.ip || 'unknown').trim();
     const now = Date.now();
     const cutoff = now - windowMs;
     const recent = (buckets.get(key) || []).filter((ts) => ts > cutoff);
 
     if (recent.length >= maxRequests) {
-      res.status(429).json({ error: 'Rate limit exceeded. Please retry shortly.' });
+      const oldest = recent[0] || now;
+      const retryAfterSec = Math.max(1, Math.ceil((oldest + windowMs - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({
+        error: options.message || 'Rate limit exceeded. Please retry shortly.',
+        retryAfterSeconds: retryAfterSec,
+      });
       return;
     }
 
     recent.push(now);
     buckets.set(key, recent);
 
-    if (buckets.size > 2000) {
+    if (buckets.size > 4000) {
       for (const [k, list] of buckets.entries()) {
         const filtered = list.filter((ts) => ts > cutoff);
         if (filtered.length === 0) buckets.delete(k);

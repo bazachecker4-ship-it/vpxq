@@ -13,15 +13,19 @@ import {
   Square,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
-import type { TelegramPollingStatus, TelegramSessionUser, TelegramStatus } from '../types';
+import type { PublicTunnelStatus, TelegramPollingStatus, TelegramSessionUser, TelegramStatus } from '../types';
 
 interface Props {
   telegramStatus: TelegramStatus | null;
   telegramUser: TelegramSessionUser | null;
+  tunnelStatus?: PublicTunnelStatus | null;
+  tunnelBusy?: boolean;
+  onRestartTunnel?: (provider?: 'localtunnel' | 'localhost.run') => Promise<void>;
   isAdmin: boolean;
   isMiniApp?: boolean;
   miniAppPlatform?: string;
   onHaptic?: (kind?: 'light' | 'medium' | 'success' | 'error') => void;
+  onOpenBotLink?: (url: string) => boolean;
   onTelegramLogin: (user: TelegramSessionUser) => void;
   onTelegramLogout: () => void;
   onRefreshOverview: () => Promise<void>;
@@ -70,18 +74,28 @@ function formatTime(iso: string | null | undefined): string {
 export const TelegramView: React.FC<Props> = ({
   telegramStatus,
   telegramUser,
+  tunnelStatus = null,
+  tunnelBusy = false,
+  onRestartTunnel,
   isAdmin,
   isMiniApp,
   miniAppPlatform,
   onHaptic,
+  onOpenBotLink,
   onTelegramLogin,
   onTelegramLogout,
   onRefreshOverview,
 }) => {
   const widgetRef = useRef<HTMLDivElement | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
   const [code, setCode] = useState('');
   const [busy, setBusy] = useState(false);
   const [copiedMiniUrl, setCopiedMiniUrl] = useState(false);
+  const [pendingDeepLink, setPendingDeepLink] = useState<{
+    nonce: string;
+    deepLink: string | null;
+    pollingActive: boolean;
+  } | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   // Admin controls
@@ -155,6 +169,106 @@ export const TelegramView: React.FC<Props> = ({
       setFeedback({ type: 'ok', text: `Успешный вход через код бота: ${res.user.displayName}` });
     } catch (err: any) {
       setFeedback({ type: 'err', text: err?.message || 'Неверный или просроченный код.' });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      if (pollTimerRef.current !== null) {
+        window.clearInterval(pollTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleDeepLinkLogin = async () => {
+    setBusy(true);
+    setFeedback(null);
+    if (pollTimerRef.current !== null) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+    try {
+      const req = await apiFetch<{
+        nonce: string;
+        deepLink: string | null;
+        botUsername: string | null;
+        pollingActive: boolean;
+        tokenHint?: string | null;
+      }>('/api/auth/telegram/request', { method: 'POST' }, false);
+      setPendingDeepLink({
+        nonce: req.nonce,
+        deepLink: req.deepLink,
+        pollingActive: req.pollingActive,
+      });
+      if (req.deepLink && onOpenBotLink) {
+        onOpenBotLink(req.deepLink);
+      }
+      if (!req.pollingActive) {
+        setFeedback({
+          type: 'err',
+          text:
+            req.tokenHint ||
+            'Ссылка создана, но Long Polling сейчас остановлен. Проверьте TELEGRAM_BOT_TOKEN в Settings > Secrets.',
+        });
+      }
+      pollTimerRef.current = window.setInterval(async () => {
+        try {
+          const poll = await apiFetch<{
+            status: 'pending' | 'approved' | 'rejected' | 'expired';
+            user?: TelegramSessionUser;
+          }>(`/api/auth/telegram/poll/${encodeURIComponent(req.nonce)}`, {}, false);
+          if (poll.status === 'approved' && poll.user) {
+            if (pollTimerRef.current !== null) window.clearInterval(pollTimerRef.current);
+            pollTimerRef.current = null;
+            setPendingDeepLink(null);
+            onTelegramLogin(poll.user);
+            onHaptic?.('success');
+            setFeedback({ type: 'ok', text: `Успешный вход через бота: ${poll.user.displayName}` });
+          } else if (poll.status === 'rejected' || poll.status === 'expired') {
+            if (pollTimerRef.current !== null) window.clearInterval(pollTimerRef.current);
+            pollTimerRef.current = null;
+            setPendingDeepLink(null);
+            setFeedback({
+              type: 'err',
+              text:
+                poll.status === 'rejected'
+                  ? 'Запрос входа отклонён в Telegram.'
+                  : 'Срок ссылки истёк. Запросите новую.',
+            });
+          }
+        } catch {
+          // ignore transient poll hiccup
+        }
+      }, 2000);
+    } catch (err: any) {
+      setFeedback({ type: 'err', text: err?.message || 'Не удалось создать ссылку входа.' });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSyncCommands = async () => {
+    if (!isAdmin) return;
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const res = await apiFetch<{ ok: boolean; commandsOk: boolean; menuButtonOk: boolean; error?: string }>(
+        '/api/telegram/sync-commands',
+        { method: 'POST' }
+      );
+      if (res.ok) {
+        setFeedback({
+          type: 'ok',
+          text: `Команды синхронизированы (${res.menuButtonOk ? 'кнопка Mini App обновлена' : 'меню команды обновлены'}).`,
+        });
+      } else {
+        setFeedback({ type: 'err', text: res.error || 'Не удалось синхронизировать команды.' });
+      }
+      await onRefreshOverview();
+    } catch (err: any) {
+      setFeedback({ type: 'err', text: err?.message || 'Ошибка синхронизации команд.' });
     } finally {
       setBusy(false);
     }
@@ -246,6 +360,8 @@ export const TelegramView: React.FC<Props> = ({
   };
 
   const pollingActive = Boolean(polling?.active);
+  const desiredActive = polling?.desiredActive !== false;
+  const watchdogActive = Boolean(polling?.watchdogActive);
 
   return (
     <div className="space-y-6">
@@ -261,9 +377,12 @@ export const TelegramView: React.FC<Props> = ({
           <span className={telegramStatus?.configured ? 'text-[#397A55]' : 'text-[#C34438]'}>
             {telegramStatus?.configured ? 'BOT CONFIGURED' : 'BOT NOT CONFIGURED'}
           </span>
-          <span className={pollingActive ? 'text-[#397A55]' : 'text-[#E89A36]'}>
-            POLLING: {pollingActive ? 'ACTIVE' : 'STOPPED'}
+          <span className={pollingActive ? 'text-[#397A55]' : desiredActive ? 'text-[#E89A36]' : 'text-[#C34438]'}>
+            POLLING: {pollingActive ? 'ACTIVE · 24/7' : desiredActive ? 'АВТОЗАПУСК ВКЛ · ОЖИДАНИЕ' : 'STOPPED'}
           </span>
+          {watchdogActive && (
+            <span className="text-[#174A83]/80 text-[10px]">WATCHDOG: ON · БЕЗ ПОЛЬЗОВАТЕЛЕЙ</span>
+          )}
           {isMiniApp && (
             <span className="text-[#174A83]">MINI APP · {miniAppPlatform || 'tg'}</span>
           )}
@@ -320,9 +439,41 @@ export const TelegramView: React.FC<Props> = ({
             </div>
           ) : (
             <div className="space-y-4">
+              <div className="space-y-2 pb-2 border-b border-[#174A83]/15">
+                <div className="font-mono text-xs text-[#252525]/75">
+                  Вариант 1: Вход через бота в 1 клик (работает без домена виджета)
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={busy || !telegramStatus?.configured}
+                    onClick={() => void handleDeepLinkLogin()}
+                    className="ink-btn-primary inline-flex items-center gap-1.5 px-4 py-2 text-sm disabled:opacity-40 cursor-pointer"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>
+                      {pendingDeepLink
+                        ? 'Ожидаю подтверждение в боте…'
+                        : `Войти через @${telegramStatus?.botUsername || 'бота'}`}
+                    </span>
+                  </button>
+                  {pendingDeepLink?.deepLink && (
+                    <a
+                      href={pendingDeepLink.deepLink}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-xs font-mono text-[#174A83] underline"
+                    >
+                      <span>Открыть ссылку</span>
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
+                  )}
+                </div>
+              </div>
+
               {telegramStatus?.authEnabled ? (
                 <div className="space-y-2">
-                  <div className="font-mono text-xs text-[#252525]/70">Вариант 1: Официальный виджет Telegram</div>
+                  <div className="font-mono text-xs text-[#252525]/70">Вариант 2: Официальный виджет Telegram</div>
                   <div ref={widgetRef} className="min-h-[44px]" />
                 </div>
               ) : (
@@ -333,7 +484,7 @@ export const TelegramView: React.FC<Props> = ({
 
               <form onSubmit={handleCodeLogin} className="space-y-2 pt-2 border-t border-[#174A83]/15">
                 <div className="font-mono text-xs text-[#252525]/75">
-                  Вариант 2: Вход по 6-значному коду из бота (команда <code>/link</code> или кнопка в меню)
+                  Вариант 3: Вход по 6-значному коду из бота (команда <code>/link</code> или кнопка в меню)
                 </div>
                 <div className="flex gap-2">
                   <input
@@ -376,12 +527,18 @@ export const TelegramView: React.FC<Props> = ({
           <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 font-mono text-xs tabular-nums">
             <div className="flex justify-between gap-2">
               <span className="text-[#252525]/65">Режим:</span>
-              <span className="text-[#174A83] font-semibold">getUpdates</span>
+              <span className="text-[#174A83] font-semibold">getUpdates (24/7)</span>
             </div>
             <div className="flex justify-between gap-2">
               <span className="text-[#252525]/65">Статус:</span>
-              <span className={pollingActive ? 'text-[#397A55] font-semibold' : 'text-[#E89A36] font-semibold'}>
-                {pollingActive ? 'ACTIVE' : 'STOPPED'}
+              <span className={pollingActive ? 'text-[#397A55] font-semibold' : desiredActive ? 'text-[#E89A36] font-semibold' : 'text-[#C34438] font-semibold'}>
+                {pollingActive ? 'ACTIVE' : desiredActive ? 'RETRYING' : 'STOPPED'}
+              </span>
+            </div>
+            <div className="flex justify-between gap-2">
+              <span className="text-[#252525]/65">Автозапуск:</span>
+              <span className={desiredActive ? 'text-[#397A55] font-semibold' : 'text-[#252525]/65'}>
+                {desiredActive ? 'ВКЛ (авто)' : 'ВЫКЛ'}
               </span>
             </div>
             <div className="flex justify-between gap-2">
@@ -392,6 +549,12 @@ export const TelegramView: React.FC<Props> = ({
               <span className="text-[#252525]/65">Ошибок:</span>
               <span className={(polling?.errorsCount ?? 0) > 0 ? 'text-[#C34438]' : 'text-[#252525]'}>
                 {polling?.errorsCount ?? 0}
+              </span>
+            </div>
+            <div className="flex justify-between gap-2">
+              <span className="text-[#252525]/65">Попытка / повтор:</span>
+              <span className="text-[#174A83]">
+                {polling?.nextRetryAt ? formatTime(polling.nextRetryAt) : `#${polling?.retryAttempts ?? 0}`}
               </span>
             </div>
             <div className="flex justify-between gap-2">
@@ -473,15 +636,24 @@ export const TelegramView: React.FC<Props> = ({
             <div className="flex flex-wrap gap-2">
               <button
                 onClick={handleStartPolling}
-                disabled={busy || !telegramStatus?.configured || pollingActive}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-sm font-notes border border-[#397A55] text-[#397A55] rounded hover:bg-[#397A55]/10 disabled:opacity-40 cursor-pointer"
+                disabled={busy || !telegramStatus?.configured}
+                aria-pressed={desiredActive}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-sm font-notes border rounded disabled:opacity-40 cursor-pointer transition-colors ${
+                  desiredActive
+                    ? 'border-[#397A55] bg-[#397A55]/15 text-[#397A55] font-semibold'
+                    : 'border-[#397A55] text-[#397A55] hover:bg-[#397A55]/10'
+                }`}
               >
                 <Play className="w-3.5 h-3.5" />
-                Запустить Polling
+                {pollingActive
+                  ? 'Polling активен (авто)'
+                  : desiredActive
+                  ? 'Автозапуск включён · Повторить'
+                  : 'Запустить Polling'}
               </button>
               <button
                 onClick={handleStopPolling}
-                disabled={busy || !pollingActive}
+                disabled={busy || (!pollingActive && !desiredActive)}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-mono border border-[#C34438] text-[#C34438] rounded hover:bg-[#C34438]/10 disabled:opacity-40 cursor-pointer"
               >
                 <Square className="w-3.5 h-3.5" />
@@ -494,6 +666,14 @@ export const TelegramView: React.FC<Props> = ({
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
                 Проверить getMe
+              </button>
+              <button
+                onClick={() => void handleSyncCommands()}
+                disabled={busy || !telegramStatus?.configured}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-mono border border-dashed border-[#174A83] text-[#174A83] rounded hover:bg-[#174A83]/10 disabled:opacity-40 cursor-pointer"
+              >
+                <Send className="w-3.5 h-3.5" />
+                Синхронизировать команды и меню
               </button>
             </div>
           )}
@@ -547,7 +727,20 @@ export const TelegramView: React.FC<Props> = ({
       </div>
 
       <div className="notebook-card-dashed p-4 font-mono text-xs text-[#252525]/80 space-y-2">
-        <div className="font-semibold text-[#174A83]">Настройка бота и Mini App (Settings &gt; Secrets &amp; @BotFather)</div>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="font-semibold text-[#174A83]">Настройка бота, Mini App и домена LocalTunnel</div>
+          <span
+            className={`text-[11px] font-semibold ${
+              tunnelStatus?.active ? 'text-[#397A55]' : 'text-[#E89A36]'
+            }`}
+          >
+            {tunnelStatus?.active
+              ? `TUNNEL: ${tunnelStatus.provider === 'localtunnel' ? 'LOCALTUNNEL' : 'FALLBACK'} ПРОВЕРЕН`
+              : tunnelStatus?.connecting || tunnelBusy
+              ? 'TUNNEL: ПРОВЕРКА ПОДКЛЮЧЕНИЯ…'
+              : 'TUNNEL: OFFLINE'}
+          </span>
+        </div>
         <div>• <code>TELEGRAM_BOT_TOKEN</code> — токен от <code>@BotFather</code> (обязательно для Long Polling и проверки входа)</div>
         <div>• <code>TELEGRAM_BOT_USERNAME</code> — имя бота без <code>@</code> (для виджета входа и прямой ссылки)</div>
         {telegramStatus?.siteUrl && (
@@ -570,10 +763,54 @@ export const TelegramView: React.FC<Props> = ({
               {copiedMiniUrl ? <Check className="w-3 h-3 text-[#397A55]" /> : <Copy className="w-3 h-3" />}
               <span>{copiedMiniUrl ? 'Скопировано' : 'Копия'}</span>
             </button>
+            {tunnelStatus?.active && tunnelStatus.url && (
+              <a
+                href={tunnelStatus.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 px-2 py-0.5 border border-[#397A55]/50 rounded text-[#397A55] hover:bg-[#397A55]/10"
+              >
+                <span>Открыть</span>
+                <ExternalLink className="w-3 h-3" />
+              </a>
+            )}
+            {onRestartTunnel && (
+              <button
+                type="button"
+                disabled={tunnelBusy}
+                onClick={() => void onRestartTunnel()}
+                className="inline-flex items-center gap-1 px-2 py-0.5 border border-dashed border-[#174A83]/45 rounded text-[#174A83] hover:bg-[#174A83]/10 cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3 h-3 ${tunnelBusy ? 'animate-spin' : ''}`} />
+                <span>Переподключить</span>
+              </button>
+            )}
+            {onRestartTunnel && (
+              <button
+                type="button"
+                disabled={tunnelBusy}
+                onClick={() =>
+                  void onRestartTunnel(tunnelStatus?.provider === 'localtunnel' ? 'localhost.run' : 'localtunnel')
+                }
+                className="inline-flex items-center gap-1 px-2 py-0.5 border border-dashed border-[#6B4C9A]/45 rounded text-[#6B4C9A] hover:bg-[#6B4C9A]/10 cursor-pointer disabled:opacity-50"
+              >
+                <span>
+                  {tunnelStatus?.provider === 'localtunnel'
+                    ? 'Без пароля (localhost.run)'
+                    : 'LocalTunnel'}
+                </span>
+              </button>
+            )}
           </div>
         )}
         <div className="text-[#252525]/65 pt-0.5">
-          Бот работает в режиме Long Polling (<code>getUpdates</code>): при запуске автоматически снимает webhook, регистрирует команды и ставит кнопку Mini App в меню чата.
+          Бот использует проверенный домен (по умолчанию <code>LocalTunnel</code>) для Mini App (<code>setChatMenuButton</code>), кнопок входа и подписок VPN без <code>302 /__cookie_check.html</code>.
+          {tunnelStatus?.provider === 'localtunnel' && tunnelStatus.tunnelPassword && (
+            <>
+              {' '}Для браузеров/WebView пароль LocalTunnel (1 раз в 7 дней):{' '}
+              <code className="text-[#174A83] font-semibold">{tunnelStatus.tunnelPassword}</code> (для VPN-клиентов пароль не требуется; для Mini App без пароля можно переключиться на <code>localhost.run</code>).
+            </>
+          )}
         </div>
       </div>
     </div>

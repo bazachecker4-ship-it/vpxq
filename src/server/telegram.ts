@@ -33,6 +33,12 @@ export interface TelegramPollingStatus {
   lastError: string | null;
   lastErrorCode?: number | null;
   tokenHint?: string | null;
+  autoStart?: boolean;
+  desiredActive?: boolean;
+  watchdogActive?: boolean;
+  independentMode?: boolean;
+  nextRetryAt?: string | null;
+  retryAttempts?: number;
 }
 
 type AskGeminiFn = (prompt: string, context?: Record<string, unknown>) => Promise<string>;
@@ -403,12 +409,136 @@ export function redeemTelegramLinkCode(code: string): { user: TelegramUser; sess
 }
 
 // ==========================================
+// DEEP-LINK BOT LOGIN (/start login_<nonce>)
+// ==========================================
+interface PendingBotLogin {
+  nonce: string;
+  status: 'pending' | 'approved' | 'rejected';
+  expiresAt: number;
+  initiatorTgId?: number;
+  tgUser?: TelegramUser;
+  sessionToken?: string;
+}
+
+const pendingBotLogins = new Map<string, PendingBotLogin>();
+const LOGIN_NONCE_RE = /^[A-Za-z0-9_-]{8,32}$/;
+
+function cleanupExpiredBotLogins() {
+  const now = Date.now();
+  for (const [k, v] of pendingBotLogins.entries()) {
+    if (v.expiresAt < now) pendingBotLogins.delete(k);
+  }
+}
+
+export function createPendingBotLogin(): {
+  nonce: string;
+  expiresAt: number;
+  deepLink: string | null;
+  botUsername: string | null;
+} {
+  cleanupExpiredBotLogins();
+  const nonce = crypto.randomBytes(12).toString('base64url');
+  const expiresAt = Date.now() + 5 * 60_000;
+  pendingBotLogins.set(nonce, { nonce, status: 'pending', expiresAt });
+  const botUsername = botManager.getStatus().botUsername || getBotUsername() || null;
+  return {
+    nonce,
+    expiresAt,
+    deepLink: botUsername ? `https://t.me/${botUsername}?start=login_${nonce}` : null,
+    botUsername,
+  };
+}
+
+function bindPendingBotLoginUser(nonce: string, tgUserId: number): PendingBotLogin | null {
+  cleanupExpiredBotLogins();
+  if (!LOGIN_NONCE_RE.test(nonce)) return null;
+  const entry = pendingBotLogins.get(nonce);
+  if (!entry || entry.expiresAt < Date.now()) return null;
+  if (entry.initiatorTgId && entry.initiatorTgId !== tgUserId) return null;
+  entry.initiatorTgId = tgUserId;
+  return entry;
+}
+
+export function approvePendingBotLogin(nonce: string, tgUser: TelegramUser): boolean {
+  cleanupExpiredBotLogins();
+  if (!LOGIN_NONCE_RE.test(nonce)) return false;
+  const entry = pendingBotLogins.get(nonce);
+  if (!entry || entry.status !== 'pending' || entry.expiresAt < Date.now()) return false;
+  if (entry.initiatorTgId && entry.initiatorTgId !== tgUser.id) return false;
+  entry.status = 'approved';
+  entry.tgUser = tgUser;
+  entry.sessionToken = issueTelegramSessionToken(tgUser);
+  return true;
+}
+
+export function rejectPendingBotLogin(nonce: string, tgUserId: number): boolean {
+  cleanupExpiredBotLogins();
+  if (!LOGIN_NONCE_RE.test(nonce)) return false;
+  const entry = pendingBotLogins.get(nonce);
+  if (!entry || entry.status !== 'pending' || entry.expiresAt < Date.now()) return false;
+  if (entry.initiatorTgId && entry.initiatorTgId !== tgUserId) return false;
+  entry.status = 'rejected';
+  return true;
+}
+
+export function checkPendingBotLogin(nonce: string):
+  | { status: 'pending'; expiresAt: number }
+  | { status: 'approved'; user: TelegramUser; sessionToken: string }
+  | { status: 'rejected' }
+  | { status: 'expired' } {
+  cleanupExpiredBotLogins();
+  if (!LOGIN_NONCE_RE.test(nonce)) return { status: 'expired' };
+  const entry = pendingBotLogins.get(nonce);
+  if (!entry || entry.expiresAt < Date.now()) {
+    if (entry) pendingBotLogins.delete(nonce);
+    return { status: 'expired' };
+  }
+  if (entry.status === 'approved' && entry.tgUser && entry.sessionToken) {
+    // One-time delivery prevents replay
+    pendingBotLogins.delete(nonce);
+    return { status: 'approved', user: entry.tgUser, sessionToken: entry.sessionToken };
+  }
+  if (entry.status === 'rejected') {
+    pendingBotLogins.delete(nonce);
+    return { status: 'rejected' };
+  }
+  return { status: 'pending', expiresAt: entry.expiresAt };
+}
+
+// Per-chat country selection (in-memory)
+const COUNTRY_CHOICES: Array<{ code: string; label: string }> = [
+  { code: 'RU', label: '🇷🇺 RU' },
+  { code: 'DE', label: '🇩🇪 DE' },
+  { code: 'NL', label: '🇳🇱 NL' },
+  { code: 'FI', label: '🇫🇮 FI' },
+  { code: 'KZ', label: '🇰🇿 KZ' },
+  { code: 'TR', label: '🇹🇷 TR' },
+  { code: 'US', label: '🇺🇸 US' },
+  { code: 'GB', label: '🇬🇧 GB' },
+  { code: 'FR', label: '🇫🇷 FR' },
+  { code: 'PL', label: '🇵🇱 PL' },
+  { code: 'UA', label: '🇺🇦 UA' },
+  { code: 'JP', label: '🇯🇵 JP' },
+  { code: 'SG', label: '🇸🇬 SG' },
+  { code: 'ALL', label: '🌍 ALL' },
+];
+const ALLOWED_COUNTRY_CODES = new Set(COUNTRY_CHOICES.map((c) => c.code));
+const userCountries = new Map<string, string>();
+
+function getChatCountry(chatKey: string): string {
+  return userCountries.get(chatKey) || 'ALL';
+}
+
+// ==========================================
 // KEYBOARDS & BOT COMMANDS
 // ==========================================
 export const BOT_COMMANDS = [
   { command: 'start', description: 'Главное меню и статус пула' },
+  { command: 'live', description: 'Постоянная подписка /sub/live (под страну)' },
   { command: 'trial', description: 'Пробная подписка (смена каждые 30 мин)' },
+  { command: 'country', description: 'Выбрать страну для автоподбора серверов' },
   { command: 'nodes', description: 'Серверы, пинги и ИИ-подбор' },
+  { command: 'prune', description: 'Удалить нерабочие (offline) узлы из пула' },
   { command: 'sources', description: 'Каталог 66 источников GitHub (РФ + Global)' },
   { command: 'ping', description: 'Запустить быструю TCP/TLS проверку узлов' },
   { command: 'ask', description: 'Свободный диалог с ИИ-агентом Gemini' },
@@ -418,15 +548,21 @@ export const BOT_COMMANDS = [
   { command: 'help', description: 'Справка по командам и возможностям' },
 ];
 
-function mainMenuKeyboard(siteUrl?: string) {
+function mainMenuKeyboard(siteUrl?: string, countryCode: string = 'ALL') {
   const bottomWebRow: Array<Record<string, unknown>> =
     siteUrl && siteUrl.startsWith('https://')
       ? [{ text: '📱 Открыть NEXUS Mini App', web_app: { url: siteUrl } }]
       : [];
+  const countryBadge = countryCode && countryCode !== 'ALL' ? countryCode : 'ALL';
 
   return {
     inline_keyboard: [
+      [{ text: '⚡ Постоянная /sub/live (сразу в клиент)', callback_data: 'live:auto:smart_ru:all' }],
       [{ text: '🔑 Пробная подписка (30 мин · РФ+TLS)', callback_data: 'tr:auto:smart_ru:all' }],
+      [
+        { text: `🌍 Страна: ${countryBadge}`, callback_data: 'country:menu' },
+        { text: '🧹 Чистка пула', callback_data: 'nodes:prune' },
+      ],
       [
         { text: '🌐 Серверы и пинги', callback_data: 'nodes:menu' },
         { text: '📚 Источники (66)', callback_data: 'sources:menu' },
@@ -440,6 +576,54 @@ function mainMenuKeyboard(siteUrl?: string) {
         { text: '❓ Помощь', callback_data: 'help:view' },
       ],
       ...(bottomWebRow.length ? [bottomWebRow] : []),
+    ],
+  };
+}
+
+function countryMenuKeyboard(selected: string) {
+  const rows: Array<Array<Record<string, unknown>>> = [];
+  for (let i = 0; i < COUNTRY_CHOICES.length; i += 3) {
+    rows.push(
+      COUNTRY_CHOICES.slice(i, i + 3).map((c) => ({
+        text: selected === c.code ? `✓ ${c.label}` : c.label,
+        callback_data: `country:set:${c.code}`,
+      }))
+    );
+  }
+  rows.push([{ text: '⚡ Открыть /sub/live', callback_data: 'live:auto:smart_ru:all' }]);
+  rows.push([{ text: '⬅️ Главное меню', callback_data: 'menu:main' }]);
+  return { inline_keyboard: rows };
+}
+
+function liveKeyboard(currentFormat: string, pool: string = 'smart_ru', proto: string = 'all', country: string = 'ALL', siteUrl?: string) {
+  const fmtBtn = (fmt: string, label: string) => ({
+    text: currentFormat === fmt ? `✓ ${label}` : label,
+    callback_data: `live:${fmt}:${pool}:${proto}`,
+  });
+  const poolBtn = (p: string, label: string) => ({
+    text: pool === p ? `✓ ${label}` : label,
+    callback_data: `live:${currentFormat}:${p}:${proto}`,
+  });
+  const protoBtn = (pr: string, label: string) => ({
+    text: proto === pr ? `✓ ${label}` : label,
+    callback_data: `live:${currentFormat}:${pool}:${pr}`,
+  });
+  const webRow =
+    siteUrl && siteUrl.startsWith('https://')
+      ? [[{ text: '📱 Настроить в Mini App', web_app: { url: siteUrl } }]]
+      : [];
+
+  return {
+    inline_keyboard: [
+      [fmtBtn('auto', 'Auto'), fmtBtn('base64', 'Base64'), fmtBtn('raw', 'Raw'), fmtBtn('clash', 'Clash'), fmtBtn('sing-box', 'sing-box')],
+      [poolBtn('smart_ru', '⭐ РФ+TLS'), poolBtn('ru', '🛡 Только РФ'), poolBtn('tls_only', '🔒 TLS OK'), poolBtn('all', 'Все')],
+      [protoBtn('all', 'Любой'), protoBtn('vless', 'VLESS'), protoBtn('trojan', 'Trojan'), protoBtn('hysteria2', 'Hy2')],
+      [
+        { text: '📷 QR /sub/live', callback_data: `liveqr:${currentFormat}:${pool}:${proto}` },
+        { text: `🌍 Страна: ${country || 'ALL'}`, callback_data: 'country:menu' },
+      ],
+      ...webRow,
+      [{ text: '⬅️ Главное меню', callback_data: 'menu:main' }],
     ],
   };
 }
@@ -488,7 +672,10 @@ function nodesMenuKeyboard() {
         { text: '🛡 РФ / Белые списки', callback_data: 'nodes:ru' },
         { text: '⚡ Проверить 5 узлов', callback_data: 'nodes:probe' },
       ],
-      [{ text: '🧠 ИИ-подбор лучших (Gemini)', callback_data: 'nodes:recommend' }],
+      [
+        { text: '🧹 Удалить offline', callback_data: 'nodes:prune' },
+        { text: '🧠 ИИ-подбор (Gemini)', callback_data: 'nodes:recommend' },
+      ],
       [{ text: '⬅️ Главное меню', callback_data: 'menu:main' }],
     ],
   };
@@ -579,14 +766,17 @@ function formatNodesList(nodes: VpnNode[], heading: string): string {
 // ==========================================
 export function getTelegramPublicStatus(baseUrl: string) {
   const configured = isTelegramConfigured();
-  const botUsername = botManager.getStatus().botUsername || getBotUsername() || null;
+  const polling = botManager.getStatus();
+  const botUsername = polling.botUsername || getBotUsername() || null;
   return {
     mode: 'polling' as const,
     configured,
     botUsername,
     botUrl: botUsername ? `https://t.me/${botUsername}` : null,
     authEnabled: configured && Boolean(botUsername),
-    polling: botManager.getStatus(),
+    deepLinkAuthEnabled: configured && Boolean(botUsername),
+    menuButtonSynced: botManager.isMenuButtonSynced(),
+    polling,
     siteUrl: baseUrl.replace(/\/+$/, ''),
     commands: BOT_COMMANDS.map((c) => ({ command: `/${c.command}`, description: c.description })),
   };
@@ -599,6 +789,13 @@ class TelegramPollingBot {
   private active = false;
   private starting = false;
   private stopRequested = false;
+  private autoStart = true;
+  private desiredActive = true;
+  private watchdogTimer: NodeJS.Timeout | null = null;
+  private nextRetryAtMs = 0;
+  private retryAttempts = 0;
+  private lastTokenHash = '';
+  private lastMetaSyncAt = 0;
   private abortController: AbortController | null = null;
   private offset = 0;
   private startedAt: string | null = null;
@@ -638,6 +835,79 @@ class TelegramPollingBot {
     if (deps.getSchedulerStatus) this.getSchedulerStatus = deps.getSchedulerStatus;
   }
 
+  public isMenuButtonSynced(): boolean {
+    return Boolean(this.active && this.menuButtonUrl);
+  }
+
+  private getCurrentTokenHash(): string {
+    const token = getBotToken();
+    if (!token) return '';
+    return crypto.createHash('sha256').update(token).digest('hex').slice(0, 16);
+  }
+
+  private ensureWatchdog() {
+    if (this.watchdogTimer) return;
+    // Runs independently of any connected browser/WebSocket users
+    this.watchdogTimer = setInterval(() => {
+      if (!this.desiredActive) return;
+
+      const currentHash = this.getCurrentTokenHash();
+      if (currentHash && currentHash !== this.lastTokenHash) {
+        // Token appeared or changed at runtime -> retry immediately with clean backoff
+        this.lastTokenHash = currentHash;
+        this.retryAttempts = 0;
+        this.nextRetryAtMs = 0;
+        this.lastMetaSyncAt = 0;
+        if (!this.active && !this.starting) {
+          void this.start({ isWatchdog: true });
+        }
+        return;
+      }
+
+      if (this.active || this.starting) return;
+      if (!isTelegramConfigured()) {
+        this.lastError = 'TELEGRAM_BOT_TOKEN не задан в Settings > Secrets.';
+        return;
+      }
+      if (Date.now() < this.nextRetryAtMs) return;
+      void this.start({ isWatchdog: true });
+    }, 15_000);
+  }
+
+  public enableAlwaysOn(): TelegramPollingStatus {
+    this.autoStart = true;
+    this.desiredActive = true;
+    this.stopRequested = false;
+    this.retryAttempts = 0;
+    this.nextRetryAtMs = 0;
+    this.lastTokenHash = this.getCurrentTokenHash();
+    this.ensureWatchdog();
+    if (isTelegramConfigured()) {
+      void this.start({ isWatchdog: false });
+    } else {
+      this.lastError = 'TELEGRAM_BOT_TOKEN не задан в Settings > Secrets.';
+    }
+    return this.getStatus();
+  }
+
+  public shutdown() {
+    this.stopRequested = true;
+    this.active = false;
+    this.starting = false;
+    if (this.watchdogTimer) {
+      clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
+    }
+    if (this.abortController) {
+      try {
+        this.abortController.abort();
+      } catch {
+        // ignore
+      }
+      this.abortController = null;
+    }
+  }
+
   public getStatus(): TelegramPollingStatus {
     return {
       mode: 'polling',
@@ -653,10 +923,21 @@ class TelegramPollingBot {
       lastError: this.lastError,
       lastErrorCode: this.lastErrorCode,
       tokenHint: this.tokenHint,
+      autoStart: this.autoStart,
+      desiredActive: this.desiredActive,
+      watchdogActive: Boolean(this.watchdogTimer),
+      independentMode: true,
+      nextRetryAt: !this.active && this.desiredActive && this.nextRetryAtMs > Date.now()
+        ? new Date(this.nextRetryAtMs).toISOString()
+        : null,
+      retryAttempts: this.retryAttempts,
     };
   }
 
-  public async start(): Promise<TelegramPollingStatus> {
+  public async start(options: { isWatchdog?: boolean } = {}): Promise<TelegramPollingStatus> {
+    this.desiredActive = true;
+    this.ensureWatchdog();
+
     if (!isTelegramConfigured()) {
       this.lastError = 'TELEGRAM_BOT_TOKEN не задан в Settings > Secrets.';
       return this.getStatus();
@@ -665,11 +946,15 @@ class TelegramPollingBot {
       return this.getStatus();
     }
 
+    if (!options.isWatchdog) {
+      this.retryAttempts = 0;
+      this.nextRetryAtMs = 0;
+    }
+
     this.starting = true;
     this.stopRequested = false;
-    this.lastError = null;
-    this.lastErrorCode = null;
-    this.tokenHint = null;
+    this.lastTokenHash = this.getCurrentTokenHash();
+    const prevErrCode = this.lastErrorCode;
 
     try {
       // 1. Validate token via getMe
@@ -679,7 +964,7 @@ class TelegramPollingBot {
         if (me.error_code === 401 || /unauthorized/i.test(me.description || '')) {
           this.tokenHint =
             getTokenFormatHint() ||
-            'Telegram отклонил токен (401 Unauthorized). Токен отозван или не соответствует боту — перевыпустите его в @BotFather (/token или /revoke), обновите TELEGRAM_BOT_TOKEN в Settings > Secrets и перезапустите Polling.';
+            'Telegram отклонил токен (401 Unauthorized). Токен отозван или не соответствует боту — перевыпустите его в @BotFather (/token или /revoke), обновите TELEGRAM_BOT_TOKEN в Settings > Secrets (бот перезапустится автоматически).';
         }
         throw new Error(me.description || 'getMe returned error');
       }
@@ -688,19 +973,27 @@ class TelegramPollingBot {
       // 2. Remove any previous webhook so long polling works cleanly
       await callTelegramApi('deleteWebhook', { drop_pending_updates: false });
 
-      // 3. Register full command menu and persistent Mini App menu button in Telegram UI
-      await callTelegramApi('setMyCommands', { commands: BOT_COMMANDS }).catch(() => {});
-      await this.syncMenuButton();
+      // 3. Register command menu and persistent Mini App menu button (throttled to avoid Telegram rate limits)
+      if (Date.now() - this.lastMetaSyncAt > 10 * 60_000) {
+        await callTelegramApi('setMyCommands', { commands: BOT_COMMANDS }).catch(() => {});
+        await this.syncMenuButton();
+        this.lastMetaSyncAt = Date.now();
+      }
 
       this.active = true;
       this.starting = false;
       this.startedAt = new Date().toISOString();
+      this.retryAttempts = 0;
+      this.nextRetryAtMs = 0;
+      this.lastError = null;
+      this.lastErrorCode = null;
+      this.tokenHint = null;
 
       realtimeHub.pushAgentEntry({
         kind: 'telegram',
         agent: 'TELEGRAM_POLLING',
-        title: `Telegram-бот запущен (Long Polling)${this.knownUsername ? ` · @${this.knownUsername}` : ''}`,
-        message: 'Предыдущий webhook отключён, зарегистрированы команды, кнопка Mini App и живой ИИ-агент для всех сообщений.',
+        title: `Telegram-бот запущен (автономно 24/7)${this.knownUsername ? ` · @${this.knownUsername}` : ''}`,
+        message: 'Long Polling активен независимо от сайта. Команды, кнопка Mini App и ИИ-агент готовы.',
       });
 
       void this.loop();
@@ -709,27 +1002,43 @@ class TelegramPollingBot {
       this.starting = false;
       this.active = false;
       this.errorsCount += 1;
+      this.retryAttempts += 1;
       this.lastError = err?.message || 'Ошибка запуска polling.';
-      if (!this.tokenHint && /unauthorized/i.test(this.lastError || '')) {
+
+      const is401 = this.lastErrorCode === 401 || /unauthorized/i.test(this.lastError || '');
+      if (is401 && !this.tokenHint) {
         this.lastErrorCode = 401;
         this.tokenHint =
           getTokenFormatHint() ||
-          'Telegram отклонил токен (401 Unauthorized). Перевыпустите TELEGRAM_BOT_TOKEN у @BotFather, обновите в Settings > Secrets и перезапустите Polling.';
+          'Telegram отклонил токен (401 Unauthorized). Обновите TELEGRAM_BOT_TOKEN в Settings > Secrets — watchdog сам подхватит его без перезапуска.';
       }
-      realtimeHub.pushAgentEntry({
-        kind: 'error',
-        agent: 'TELEGRAM_POLLING',
-        title: 'Не удалось запустить Telegram polling',
-        message: this.tokenHint || this.lastError || 'Unknown error',
-      });
+
+      // Exponential backoff (longer for 401 so we never spam Telegram API)
+      const delayMs = is401
+        ? Math.min(5 * 60_000, 30_000 * Math.pow(2, Math.min(this.retryAttempts - 1, 3)))
+        : Math.min(30_000, 5_000 * Math.pow(1.5, Math.min(this.retryAttempts - 1, 5)));
+      this.nextRetryAtMs = Date.now() + Math.round(delayMs);
+
+      // Avoid spamming duplicate error entries on every watchdog cycle
+      const shouldLog = !options.isWatchdog || this.retryAttempts === 1 || this.retryAttempts % 5 === 0 || prevErrCode !== this.lastErrorCode;
+      if (shouldLog) {
+        realtimeHub.pushAgentEntry({
+          kind: 'error',
+          agent: 'TELEGRAM_POLLING',
+          title: is401 ? 'Ожидание рабочего токена Telegram (401)' : 'Автоперезапуск Telegram polling запланирован',
+          message: `${this.tokenHint || this.lastError || 'Unknown error'} · Повтор через ${Math.round(delayMs / 1000)} сек.`,
+        });
+      }
       return this.getStatus();
     }
   }
 
   public stop(): TelegramPollingStatus {
+    this.desiredActive = false;
     this.stopRequested = true;
     this.active = false;
     this.starting = false;
+    this.nextRetryAtMs = 0;
     if (this.abortController) {
       try {
         this.abortController.abort();
@@ -741,7 +1050,7 @@ class TelegramPollingBot {
     realtimeHub.pushAgentEntry({
       kind: 'telegram',
       agent: 'TELEGRAM_POLLING',
-      title: 'Telegram polling остановлен',
+      title: 'Telegram polling остановлен вручную',
       message: `Всего обработано обновлений: ${this.updatesProcessed}.`,
     });
     return this.getStatus();
@@ -762,7 +1071,7 @@ class TelegramPollingBot {
           body: JSON.stringify({
             offset: this.offset,
             timeout: 25,
-            allowed_updates: ['message', 'callback_query'],
+            allowed_updates: ['message', 'callback_query', 'my_chat_member'],
           }),
           signal: controller.signal,
         });
@@ -773,37 +1082,49 @@ class TelegramPollingBot {
           result?: Array<Record<string, any>>;
           description?: string;
           error_code?: number;
+          parameters?: { retry_after?: number };
         };
 
         if (!data.ok) {
           this.errorsCount += 1;
           this.lastErrorCode = data.error_code ?? null;
           this.lastError = data.description || `Telegram API error ${data.error_code || res.status}`;
+          if (data.error_code === 429) {
+            const retryAfterSec = Math.max(2, Number(data.parameters?.retry_after) || 5);
+            this.nextRetryAtMs = Date.now() + (retryAfterSec + 1) * 1000;
+            await this.sleep((retryAfterSec + 1) * 1000);
+            continue;
+          }
           if (data.error_code === 401 || /unauthorized/i.test(this.lastError)) {
             this.tokenHint =
               getTokenFormatHint() ||
-              'Telegram отклонил токен (401 Unauthorized). Проверьте TELEGRAM_BOT_TOKEN в Settings > Secrets.';
-            this.stopRequested = true;
+              'Telegram отклонил токен (401 Unauthorized). Проверьте TELEGRAM_BOT_TOKEN в Settings > Secrets — watchdog автоматически перезапустит бота после обновления.';
+            // Keep desiredActive=true so watchdog retries automatically instead of permanently dying
             this.active = false;
+            this.retryAttempts += 1;
+            const retryMs = Math.min(5 * 60_000, 30_000 * Math.pow(2, Math.min(this.retryAttempts - 1, 3)));
+            this.nextRetryAtMs = Date.now() + retryMs;
             realtimeHub.pushAgentEntry({
               kind: 'error',
               agent: 'TELEGRAM_POLLING',
-              title: 'Polling остановлен: 401 Unauthorized',
-              message: this.tokenHint,
+              title: 'Polling ожидает рабочий токен (401 Unauthorized)',
+              message: `${this.tokenHint} Повтор через ${Math.round(retryMs / 1000)} сек.`,
             });
             break;
           }
           if (data.error_code === 409) {
-            // Another instance is polling the same bot token; slow down gently
-            await this.sleep(8000);
+            // Another instance is briefly polling the same bot token; back off gently and keep trying
+            await this.sleep(12_000);
           } else {
             await this.sleep(backoffMs);
-            backoffMs = Math.min(15_000, backoffMs * 1.5);
+            backoffMs = Math.min(30_000, backoffMs * 1.5);
           }
           continue;
         }
 
         backoffMs = 1500;
+        this.retryAttempts = 0;
+        this.nextRetryAtMs = 0;
         this.lastError = null;
         this.lastErrorCode = null;
         this.tokenHint = null;
@@ -830,16 +1151,20 @@ class TelegramPollingBot {
         clearTimeout(timer);
         if (this.stopRequested) break;
         if (err?.name === 'AbortError') {
-          // Normal poll timeout retry
+          // Normal long-poll timeout retry
           continue;
         }
         this.errorsCount += 1;
         this.lastError = err?.message || 'Network error during polling';
         await this.sleep(backoffMs);
-        backoffMs = Math.min(15_000, backoffMs * 1.5);
+        backoffMs = Math.min(30_000, backoffMs * 1.5);
       }
     }
     this.active = false;
+    // Schedule quick reconnect via watchdog if stopped unexpectedly while desiredActive
+    if (this.desiredActive && !this.stopRequested && this.nextRetryAtMs < Date.now()) {
+      this.nextRetryAtMs = Date.now() + 10_000;
+    }
   }
 
   private sleep(ms: number) {
@@ -847,6 +1172,10 @@ class TelegramPollingBot {
   }
 
   private async processUpdate(update: Record<string, any>) {
+    // Gracefully ignore bot membership changes without throwing
+    if (update.my_chat_member) {
+      return;
+    }
     const callback = update.callback_query;
     const msg = update.message || callback?.message;
     if (!msg?.chat?.id) return;
@@ -912,21 +1241,89 @@ class TelegramPollingBot {
       return;
     }
 
+    if (data.startsWith('tgauth:ok:')) {
+      const nonce = data.slice('tgauth:ok:'.length);
+      const ok = approvePendingBotLogin(nonce, tgUser);
+      if (ok) {
+        realtimeHub.pushAgentEntry({
+          kind: 'telegram',
+          agent: 'TELEGRAM_AUTH',
+          title: `Подтверждён вход через бота: ${userLabel}`,
+          message: `Deep-link сессия подтверждена в чате ${chatId}.`,
+        });
+        await editOrSend(
+          chatId,
+          msgId,
+          `✅ <b>Вход на сайт подтверждён!</b>\n\nВы авторизованы как <b>${escapeHtml(userLabel)}</b>. Можете вернуться в браузер — вкладка «Обновить данные» войдёт автоматически.`,
+          mainMenuKeyboard(this.baseUrlProvider(), getChatCountry(String(chatId))),
+          'HTML'
+        );
+      } else {
+        await editOrSend(
+          chatId,
+          msgId,
+          '⌛ Ссылка для входа устарела, уже использована или открыта другим пользователем. Запросите новую на сайте.',
+          mainMenuKeyboard(this.baseUrlProvider(), getChatCountry(String(chatId))),
+          'HTML'
+        );
+      }
+      return;
+    }
+
+    if (data.startsWith('tgauth:no:')) {
+      const nonce = data.slice('tgauth:no:'.length);
+      rejectPendingBotLogin(nonce, tgUser.id);
+      await editOrSend(
+        chatId,
+        msgId,
+        '🚫 Запрос входа отклонён. Если это были не вы, никаких действий не требуется.',
+        mainMenuKeyboard(this.baseUrlProvider(), getChatCountry(String(chatId))),
+        'HTML'
+      );
+      return;
+    }
+
+    if (data === 'country:menu') {
+      await this.showCountryMenu(chatId, msgId);
+      return;
+    }
+
+    if (data.startsWith('country:set:')) {
+      const code = data.slice('country:set:'.length).toUpperCase();
+      if (ALLOWED_COUNTRY_CODES.has(code)) {
+        userCountries.set(String(chatId), code);
+      }
+      await this.showCountryMenu(chatId, msgId);
+      return;
+    }
+
+    if (data.startsWith('liveqr:')) {
+      const [, fmt = 'auto', pool = 'smart_ru', proto = 'all'] = data.split(':');
+      await this.sendLiveQrPhoto(chatId, fmt, pool, proto, getChatCountry(String(chatId)));
+      return;
+    }
+
+    if (data.startsWith('live:')) {
+      const [, fmt = 'auto', pool = 'smart_ru', proto = 'all'] = data.split(':');
+      await this.showLive(chatId, msgId, fmt, pool, proto, getChatCountry(String(chatId)));
+      return;
+    }
+
     if (data.startsWith('trqr:')) {
       const [, fmt = 'auto', pool = 'smart_ru', proto = 'all'] = data.split(':');
-      await this.sendTrialQrPhoto(chatId, fmt, pool, proto);
+      await this.sendTrialQrPhoto(chatId, fmt, pool, proto, getChatCountry(String(chatId)));
       return;
     }
 
     if (data.startsWith('tr:')) {
       const [, fmt = 'auto', pool = 'smart_ru', proto = 'all'] = data.split(':');
-      await this.showTrial(chatId, msgId, fmt, pool, proto);
+      await this.showTrial(chatId, msgId, fmt, pool, proto, getChatCountry(String(chatId)));
       return;
     }
 
     if (data.startsWith('trial:')) {
       const fmt = data.slice(6) || 'auto';
-      await this.showTrial(chatId, msgId, fmt, 'smart_ru', 'all');
+      await this.showTrial(chatId, msgId, fmt, 'smart_ru', 'all', getChatCountry(String(chatId)));
       return;
     }
 
@@ -999,6 +1396,24 @@ class TelegramPollingBot {
         await editOrSend(chatId, msgId, `⚡ <b>Проверка узлов</b>\n${escapeHtml(label)}\n${buildProgressBar(pct)}`, undefined, 'HTML');
       });
       await editOrSend(chatId, msgId, resultText, nodesMenuKeyboard(), 'HTML');
+      return;
+    }
+
+    if (data === 'nodes:prune') {
+      const pruned = storage.pruneBadNodes({ removeOffline: true, actor: 'TELEGRAM_BOT' });
+      realtimeHub.pushAgentEntry({
+        kind: 'result',
+        agent: 'TELEGRAM_BOT',
+        title: `Чистка пула из Telegram (${userLabel})`,
+        message: `Удалено ${pruned.totalRemoved} (offline: ${pruned.removedOffline}, slow: ${pruned.removedSlow}). Осталось: ${pruned.remaining}.`,
+      });
+      await editOrSend(
+        chatId,
+        msgId,
+        `🧹 <b>Чистка пула завершена</b>\n\n• Удалено offline: <b>${pruned.removedOffline}</b>\n• Удалено медленных: <b>${pruned.removedSlow}</b>\n• Всего удалено: <b>${pruned.totalRemoved}</b>\n• Осталось узлов: <b>${pruned.remaining}</b>`,
+        nodesMenuKeyboard(),
+        'HTML'
+      );
       return;
     }
 
@@ -1165,12 +1580,14 @@ class TelegramPollingBot {
   private async sendWelcomeMenu(chatId: number | string, msgId: number | undefined, tgUser: TelegramUser) {
     const m = storage.getDashboardMetrics();
     const trial = await getCurrentTrialInfo(this.baseUrlProvider());
+    const cc = getChatCountry(String(chatId));
     const text =
       `👋 <b>Привет, ${escapeHtml(tgUser.first_name)}! Это NEXUS VPN Intelligence.</b>\n\n` +
       `• Узлов в пуле: <b>${m.totalNodes}</b> (проверено TCP/TLS: <b>${m.onlineNodes + m.reachableOnlyNodes}</b>)\n` +
+      `• Выбранная страна: <b>${escapeHtml(cc)}</b>\n` +
       `• Пробный код (30 мин): <code>${escapeHtml(trial.shortCode)}</code>\n\n` +
       `💬 <i>Пишите обычным текстом без команд — ИИ-агент поймёт задачу, при необходимости уточнит детали, выполнит проверку и покажет прогресс.</i>`;
-    await editOrSend(chatId, msgId, text, mainMenuKeyboard(this.baseUrlProvider()), 'HTML');
+    await editOrSend(chatId, msgId, text, mainMenuKeyboard(this.baseUrlProvider(), cc), 'HTML');
   }
 
   private async handleCommand(
@@ -1188,6 +1605,34 @@ class TelegramPollingBot {
     });
 
     if (cmd === '/start' || cmd === '/menu') {
+      if (cmd === '/start' && args.startsWith('login_')) {
+        const nonce = args.slice('login_'.length).trim();
+        const entry = bindPendingBotLoginUser(nonce, tgUser.id);
+        if (!entry) {
+          await sendTelegramMessage(
+            chatId,
+            '⌛ Ссылка для входа устарела или уже использована. Запросите новую на сайте во вкладке «Обновить данные» или «Telegram».',
+            { reply_markup: mainMenuKeyboard(this.baseUrlProvider(), getChatCountry(String(chatId))) }
+          );
+          return;
+        }
+        await sendTelegramMessage(
+          chatId,
+          `🔐 <b>Подтверждение входа в NEXUS VPN</b>\n\nАккаунт: <b>${escapeHtml(userLabel)}</b>\n\nНажмите кнопку ниже, чтобы войти на сайте в открытом браузере (действует 5 мин):`,
+          {
+            parse_mode: 'HTML',
+            reply_markup: {
+              inline_keyboard: [
+                [
+                  { text: '✅ Подтвердить вход', callback_data: `tgauth:ok:${nonce}` },
+                  { text: '❌ Отклонить', callback_data: `tgauth:no:${nonce}` },
+                ],
+              ],
+            },
+          }
+        );
+        return;
+      }
       await this.sendWelcomeMenu(chatId, undefined, tgUser);
       return;
     }
@@ -1195,13 +1640,37 @@ class TelegramPollingBot {
     if (cmd === '/reset' || cmd === '/cancel') {
       chatSessions.delete(String(chatId));
       await sendTelegramMessage(chatId, '🧹 Контекст диалога с ИИ сброшен.', {
-        reply_markup: mainMenuKeyboard(this.baseUrlProvider()),
+        reply_markup: mainMenuKeyboard(this.baseUrlProvider(), getChatCountry(String(chatId))),
       });
       return;
     }
 
+    if (cmd === '/live') {
+      await this.showLive(chatId, undefined, args || 'auto', 'smart_ru', 'all', getChatCountry(String(chatId)));
+      return;
+    }
+
+    if (cmd === '/country') {
+      const candidate = args.trim().toUpperCase();
+      if (candidate && ALLOWED_COUNTRY_CODES.has(candidate)) {
+        userCountries.set(String(chatId), candidate);
+      }
+      await this.showCountryMenu(chatId, undefined);
+      return;
+    }
+
+    if (cmd === '/prune') {
+      const pruned = storage.pruneBadNodes({ removeOffline: true, actor: 'TELEGRAM_BOT' });
+      await sendTelegramMessage(
+        chatId,
+        `🧹 <b>Чистка пула завершена</b>\n\n• Удалено offline: <b>${pruned.removedOffline}</b>\n• Удалено медленных: <b>${pruned.removedSlow}</b>\n• Осталось узлов: <b>${pruned.remaining}</b>`,
+        { parse_mode: 'HTML', reply_markup: nodesMenuKeyboard() }
+      );
+      return;
+    }
+
     if (cmd === '/trial') {
-      await this.showTrial(chatId, undefined, args || 'auto', 'smart_ru', 'all');
+      await this.showTrial(chatId, undefined, args || 'auto', 'smart_ru', 'all', getChatCountry(String(chatId)));
       return;
     }
 
@@ -1332,7 +1801,7 @@ class TelegramPollingBot {
         onProgress: updateProgress,
         onCreateLinkCode: () => createTelegramLinkCode(tgUser),
         onSendQrPhoto: async ({ format, pool, proto }) => {
-          await this.sendTrialQrPhoto(chatId, format, pool, proto);
+          await this.sendTrialQrPhoto(chatId, format, pool, proto, getChatCountry(chatKey));
         },
         getSchedulerStatus: this.getSchedulerStatus,
       });
@@ -1400,10 +1869,11 @@ class TelegramPollingBot {
     }
   }
 
-  public async syncMenuButton(): Promise<void> {
-    if (!isTelegramConfigured()) return;
+  public async syncMenuButton(force: boolean = false): Promise<boolean> {
+    if (!isTelegramConfigured()) return false;
     const siteUrl = this.baseUrlProvider();
-    if (!siteUrl.startsWith('https://') || this.menuButtonUrl === siteUrl) return;
+    if (!siteUrl.startsWith('https://')) return false;
+    if (!force && this.menuButtonUrl === siteUrl) return true;
     const res = await callTelegramApi('setChatMenuButton', {
       menu_button: {
         type: 'web_app',
@@ -1413,16 +1883,106 @@ class TelegramPollingBot {
     }).catch(() => ({ ok: false }));
     if (res.ok) {
       this.menuButtonUrl = siteUrl;
+      return true;
     }
+    return false;
   }
 
-  private buildFilteredTrialUrl(baseTrialUrl: string, format: string, pool: string, proto: string): string {
+  public async syncCommandsAndMenu(): Promise<{ ok: boolean; commandsOk: boolean; menuButtonOk: boolean; error?: string }> {
+    if (!isTelegramConfigured()) {
+      return { ok: false, commandsOk: false, menuButtonOk: false, error: 'TELEGRAM_BOT_TOKEN не задан.' };
+    }
+    const cmdRes = await callTelegramApi('setMyCommands', { commands: BOT_COMMANDS }).catch((err: any) => ({
+      ok: false,
+      description: err?.message,
+    }));
+    const menuButtonOk = await this.syncMenuButton(true);
+    const commandsOk = Boolean(cmdRes.ok);
+    return {
+      ok: commandsOk,
+      commandsOk,
+      menuButtonOk,
+      ...(!commandsOk ? { error: cmdRes.description || 'Не удалось обновить команды в Telegram.' } : {}),
+    };
+  }
+
+  private buildFilteredSubUrl(
+    baseUrl: string,
+    format: string,
+    pool: string,
+    proto: string,
+    country?: string
+  ): string {
     const params = new URLSearchParams();
     if (format && format !== 'auto') params.set('format', format);
     if (pool && pool !== 'smart_ru') params.set('pool', pool);
     if (proto && proto !== 'all') params.set('proto', proto);
+    if (country && country !== 'ALL') params.set('country', country);
     const qs = params.toString();
-    return qs ? `${baseTrialUrl}?${qs}` : baseTrialUrl;
+    return qs ? `${baseUrl}?${qs}` : baseUrl;
+  }
+
+  private async showCountryMenu(chatId: number | string, msgId: number | undefined) {
+    const selected = getChatCountry(String(chatId));
+    await editOrSend(
+      chatId,
+      msgId,
+      `🌍 <b>Страна для автоподбора серверов</b>\n\nТекущий выбор: <b>${escapeHtml(selected)}</b>\n\nВыбранная страна автоматически добавляется к ссылкам <code>/sub/live</code> и пробным подпискам из бота.`,
+      countryMenuKeyboard(selected),
+      'HTML'
+    );
+  }
+
+  private async showLive(
+    chatId: number | string,
+    msgId: number | undefined,
+    format: string,
+    pool: string = 'smart_ru',
+    proto: string = 'all',
+    country: string = 'ALL'
+  ) {
+    void this.syncMenuButton();
+    const cleanFmt = ['auto', 'base64', 'raw', 'clash', 'sing-box'].includes(format) ? format : 'auto';
+    const cleanPool = ['smart_ru', 'ru', 'tls_only', 'all'].includes(pool) ? pool : 'smart_ru';
+    const cleanProto = ['all', 'vless', 'trojan', 'hysteria2', 'vmess', 'shadowsocks'].includes(proto) ? proto : 'all';
+    const cleanCountry = ALLOWED_COUNTRY_CODES.has(country) ? country : 'ALL';
+    const baseLive = `${this.baseUrlProvider().replace(/\/+$/, '')}/sub/live`;
+    const url = this.buildFilteredSubUrl(baseLive, cleanFmt, cleanPool, cleanProto, cleanCountry);
+    const m = storage.getDashboardMetrics();
+
+    await editOrSend(
+      chatId,
+      msgId,
+      `⚡ <b>Постоянная подписка /sub/live</b>\n\n` +
+        `Вставьте ссылку прямо в v2rayNG, Hiddify, Happ, Clash или sing-box:\n<code>${escapeHtml(url)}</code>\n\n` +
+        `• Формат: <b>${escapeHtml(cleanFmt)}</b> · Пул: <b>${escapeHtml(cleanPool)}</b> · Протокол: <b>${escapeHtml(cleanProto.toUpperCase())}</b>\n` +
+        `• Страна: <b>${escapeHtml(cleanCountry)}</b>\n` +
+        `• Актуальных узлов в базе: <b>${m.totalNodes}</b> (проверено TCP/TLS: <b>${m.onlineNodes + m.reachableOnlyNodes}</b>)`,
+      liveKeyboard(cleanFmt, cleanPool, cleanProto, cleanCountry, this.baseUrlProvider()),
+      'HTML'
+    );
+  }
+
+  private async sendLiveQrPhoto(
+    chatId: number | string,
+    format: string,
+    pool: string,
+    proto: string,
+    country: string = 'ALL'
+  ) {
+    const cleanFmt = ['auto', 'base64', 'raw', 'clash', 'sing-box'].includes(format) ? format : 'auto';
+    const cleanPool = ['smart_ru', 'ru', 'tls_only', 'all'].includes(pool) ? pool : 'smart_ru';
+    const cleanProto = ['all', 'vless', 'trojan', 'hysteria2', 'vmess', 'shadowsocks'].includes(proto) ? proto : 'all';
+    const cleanCountry = ALLOWED_COUNTRY_CODES.has(country) ? country : 'ALL';
+    const baseLive = `${this.baseUrlProvider().replace(/\/+$/, '')}/sub/live`;
+    const url = this.buildFilteredSubUrl(baseLive, cleanFmt, cleanPool, cleanProto, cleanCountry);
+    const png = await generateQrPngBuffer(url);
+    await sendTelegramPhoto(
+      chatId,
+      png,
+      `QR-код постоянной подписки /sub/live (${cleanFmt}/${cleanPool}/${cleanProto} · ${cleanCountry})\n${url}`,
+      backToMenuKeyboard([{ text: '⚡ Назад к /sub/live', callback_data: `live:${cleanFmt}:${cleanPool}:${cleanProto}` }])
+    );
   }
 
   private async showTrial(
@@ -1430,12 +1990,14 @@ class TelegramPollingBot {
     msgId: number | undefined,
     format: string,
     pool: string = 'smart_ru',
-    proto: string = 'all'
+    proto: string = 'all',
+    country: string = 'ALL'
   ) {
     void this.syncMenuButton();
     const cleanFmt = ['auto', 'base64', 'raw', 'clash', 'sing-box'].includes(format) ? format : 'auto';
     const cleanPool = ['smart_ru', 'ru', 'tls_only', 'all'].includes(pool) ? pool : 'smart_ru';
     const cleanProto = ['all', 'vless', 'trojan', 'hysteria2', 'vmess', 'shadowsocks'].includes(proto) ? proto : 'all';
+    const cleanCountry = ALLOWED_COUNTRY_CODES.has(country) ? country : 'ALL';
 
     const poolLabels: Record<string, string> = {
       smart_ru: 'Умный РФ + TLS OK',
@@ -1445,7 +2007,7 @@ class TelegramPollingBot {
     };
 
     const trial = await getCurrentTrialInfo(this.baseUrlProvider());
-    const url = this.buildFilteredTrialUrl(trial.url, cleanFmt, cleanPool, cleanProto);
+    const url = this.buildFilteredSubUrl(trial.url, cleanFmt, cleanPool, cleanProto, cleanCountry);
     const mins = Math.floor(trial.secondsRemaining / 60);
     const secs = trial.secondsRemaining % 60;
     const poolLine =
@@ -1458,7 +2020,7 @@ class TelegramPollingBot {
       msgId,
       `🔑 <b>Пробная подписка (автосмена каждые 30 мин)</b>\n\n` +
         `Код: <code>${escapeHtml(trial.shortCode)}</code>\n` +
-        `Фильтры: ${escapeHtml(cleanFmt)} · ${escapeHtml(poolLabels[cleanPool])} · ${escapeHtml(cleanProto.toUpperCase())}\n` +
+        `Фильтры: ${escapeHtml(cleanFmt)} · ${escapeHtml(poolLabels[cleanPool])} · ${escapeHtml(cleanProto.toUpperCase())} · ${escapeHtml(cleanCountry)}\n` +
         `Ссылка (нажмите для копирования):\n<code>${escapeHtml(url)}</code>\n` +
         `До смены: <b>${mins} мин ${secs} сек</b>\n${poolLine}`,
       trialKeyboard(cleanFmt, cleanPool, cleanProto, this.baseUrlProvider()),
@@ -1466,17 +2028,24 @@ class TelegramPollingBot {
     );
   }
 
-  private async sendTrialQrPhoto(chatId: number | string, format: string, pool: string, proto: string) {
+  private async sendTrialQrPhoto(
+    chatId: number | string,
+    format: string,
+    pool: string,
+    proto: string,
+    country: string = 'ALL'
+  ) {
     const cleanFmt = ['auto', 'base64', 'raw', 'clash', 'sing-box'].includes(format) ? format : 'auto';
     const cleanPool = ['smart_ru', 'ru', 'tls_only', 'all'].includes(pool) ? pool : 'smart_ru';
     const cleanProto = ['all', 'vless', 'trojan', 'hysteria2', 'vmess', 'shadowsocks'].includes(proto) ? proto : 'all';
+    const cleanCountry = ALLOWED_COUNTRY_CODES.has(country) ? country : 'ALL';
     const trial = await getCurrentTrialInfo(this.baseUrlProvider());
-    const url = this.buildFilteredTrialUrl(trial.url, cleanFmt, cleanPool, cleanProto);
+    const url = this.buildFilteredSubUrl(trial.url, cleanFmt, cleanPool, cleanProto, cleanCountry);
     const png = await generateQrPngBuffer(url);
     await sendTelegramPhoto(
       chatId,
       png,
-      `QR-код пробной подписки (код ${trial.shortCode} · ${cleanFmt}/${cleanPool}/${cleanProto})\n${url}`,
+      `QR-код пробной подписки (код ${trial.shortCode} · ${cleanFmt}/${cleanPool}/${cleanProto} · ${cleanCountry})\n${url}`,
       backToMenuKeyboard([{ text: '🔑 Назад к подписке', callback_data: `tr:${cleanFmt}:${cleanPool}:${cleanProto}` }])
     );
   }

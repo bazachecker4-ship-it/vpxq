@@ -8,15 +8,197 @@
     <meta property="og:title" content="NEXUS VPN Intelligence" />
     <meta property="og:description" content="Интерактивная инженерная тетрадь NEXUS VPN: 8-поточный сбор, проверка TCP/TLS и умная универсальная подписка." />
     <meta property="og:type" content="website" />
+    <meta name="theme-color" content="#F4EBD8" />
     <meta name="twitter:card" content="summary_large_image" />
-    <script src="https://telegram.org/js/telegram-web-app.js"></script>
+    <style>
+      html, body {
+        margin: 0;
+        padding: 0;
+        background-color: #F4EBD8;
+        color: #252525;
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      }
+      #nexus-boot-shell {
+        min-height: 100vh;
+        min-height: 100dvh;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+        box-sizing: border-box;
+        background-color: #F4EBD8;
+        background-image:
+          linear-gradient(to right, rgba(23, 74, 131, 0.08) 1px, transparent 1px),
+          linear-gradient(to bottom, rgba(23, 74, 131, 0.08) 1px, transparent 1px);
+        background-size: 24px 24px;
+        color: #174A83;
+      }
+      .nexus-boot-title {
+        font-size: 28px;
+        font-weight: 700;
+        letter-spacing: 0.02em;
+        margin: 0 0 8px 0;
+      }
+      .nexus-boot-sub {
+        font-size: 13px;
+        color: rgba(37, 37, 37, 0.72);
+        margin: 0 0 14px 0;
+        text-align: center;
+      }
+      .nexus-boot-track {
+        width: min(260px, 78vw);
+        height: 4px;
+        border-radius: 99px;
+        border: 1px solid rgba(23, 74, 131, 0.35);
+        background: rgba(23, 74, 131, 0.08);
+        overflow: hidden;
+      }
+      .nexus-boot-bar {
+        height: 100%;
+        width: 38%;
+        background: #174A83;
+        border-radius: 99px;
+        animation: nexusBootSlide 1.15s ease-in-out infinite;
+      }
+      @keyframes nexusBootSlide {
+        0% { transform: translateX(-100%); }
+        100% { transform: translateX(300%); }
+      }
+      #nexus-boot-error {
+        display: none;
+        margin-top: 16px;
+        max-width: 420px;
+        padding: 12px 14px;
+        border: 1.5px dashed #C34438;
+        border-radius: 8px;
+        color: #C34438;
+        font-size: 12px;
+        text-align: left;
+        word-break: break-word;
+      }
+      #nexus-boot-error button {
+        margin-top: 10px;
+        padding: 6px 12px;
+        border: 1px solid #174A83;
+        border-radius: 6px;
+        background: transparent;
+        color: #174A83;
+        cursor: pointer;
+        font-size: 12px;
+      }
+    </style>
+    <script>
+      (function () {
+        var retryCount = 0;
+        var maxRetries = 2;
+        var retryTimer = null;
+
+        function isBooting() {
+          return !window.__nexusAppMounted && !!document.getElementById('nexus-boot-shell');
+        }
+
+        function setSubText(text) {
+          var sub = document.querySelector('#nexus-boot-shell .nexus-boot-sub');
+          if (sub) sub.textContent = text;
+        }
+
+        function showBootErr(msg) {
+          var el = document.getElementById('nexus-boot-error');
+          var txt = document.getElementById('nexus-boot-error-text');
+          if (!el || !txt) return;
+          txt.textContent = String(msg || 'Ошибка загрузки скриптов интерфейса.');
+          el.style.display = 'block';
+        }
+
+        function scheduleEntryRetry(failedSrc) {
+          if (retryTimer || !isBooting() || retryCount >= maxRetries) return false;
+          retryCount += 1;
+          var delayMs = retryCount === 1 ? 4500 : 9000;
+          setSubText('Временный лимит запросов прокси — ждём и повторяем запуск (' + retryCount + '/' + maxRetries + ')…');
+          retryTimer = window.setTimeout(function () {
+            retryTimer = null;
+            if (!isBooting()) return;
+            var el = document.querySelector('script[type="module"][src*="/src/main.tsx"], script[type="module"][src*="/assets/index-"]');
+            var rawSrc = failedSrc || (el && el.getAttribute('src')) || '/src/main.tsx';
+            var base = rawSrc.split('?')[0];
+            var s = document.createElement('script');
+            s.type = 'module';
+            s.crossOrigin = 'anonymous';
+            s.src = base + '?retry=' + retryCount;
+            document.body.appendChild(s);
+          }, delayMs);
+          return true;
+        }
+
+        window.addEventListener('error', function (e) {
+          if (!isBooting()) return;
+          if (e && e.target && (e.target.tagName === 'SCRIPT' || e.target.tagName === 'LINK')) {
+            var src = e.target.src || e.target.href || '';
+            if (src.indexOf('fonts.googleapis.com') !== -1 || src.indexOf('telegram.org') !== -1) return;
+            if (e.target.tagName === 'SCRIPT' && (src.indexOf('/src/main.tsx') !== -1 || src.indexOf('/assets/index-') !== -1)) {
+              if (scheduleEntryRetry(src)) return;
+            }
+            showBootErr('Не удалось загрузить модуль ' + (src || '') + ' (лимит запросов прокси). Подождите 10 сек и нажмите перезагрузить.');
+            return;
+          }
+          showBootErr(e && e.message ? e.message : 'Сбой загрузки ресурса.');
+        }, true);
+
+        window.addEventListener('unhandledrejection', function (e) {
+          if (!isBooting()) return;
+          var reason = e && e.reason;
+          var msg = String(reason && reason.message ? reason.message : reason || '');
+          if (/websocket closed without opened|failed to connect to websocket|vite-hmr|websocket/i.test(msg)) {
+            return;
+          }
+          if (/dynamically imported module|importing a module script/i.test(msg) && scheduleEntryRetry()) {
+            return;
+          }
+          showBootErr(msg);
+        });
+
+        window.setTimeout(function () {
+          if (isBooting() && retryCount === 0) {
+            setSubText('Подгружаем интерфейс, подождите пару секунд…');
+          }
+        }, 6500);
+
+        window.setTimeout(function () {
+          if (isBooting()) {
+            showBootErr('Загрузка затянулась (лимит запросов прокси превью). Подождите 10–15 секунд и нажмите кнопку ниже.');
+          }
+        }, 22000);
+      })();
+    </script>
+    <script src="https://telegram.org/js/telegram-web-app.js" defer></script>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Bad+Script&family=Caveat:wght@500;600;700&family=Handjet:wght@500;700&family=JetBrains+Mono:wght@400;500;600;700&family=Marck+Script&family=Neucha&display=swap" rel="stylesheet">
+    <link
+      rel="preload"
+      as="style"
+      href="https://fonts.googleapis.com/css2?family=Bad+Script&family=Caveat:wght@500;600;700&family=Handjet:wght@500;700&family=JetBrains+Mono:wght@400;500;600;700&family=Marck+Script&family=Neucha&display=swap"
+      onload="this.onload=null;this.rel='stylesheet'"
+    >
+    <noscript>
+      <link
+        href="https://fonts.googleapis.com/css2?family=Bad+Script&family=Caveat:wght@500;600;700&family=Handjet:wght@500;700&family=JetBrains+Mono:wght@400;500;600;700&family=Marck+Script&family=Neucha&display=swap"
+        rel="stylesheet"
+      >
+    </noscript>
   </head>
   <body class="bg-[#F4EBD8] text-[#252525] antialiased selection:bg-[#E89A36]/30 selection:text-[#174A83]">
-    <div id="root"></div>
+    <div id="root">
+      <div id="nexus-boot-shell">
+        <h1 class="nexus-boot-title">NEXUS VPN</h1>
+        <p class="nexus-boot-sub">Открываем инженерную тетрадь…</p>
+        <div class="nexus-boot-track"><div class="nexus-boot-bar"></div></div>
+        <div id="nexus-boot-error">
+          <div id="nexus-boot-error-text"></div>
+          <button type="button" onclick="try{localStorage.clear()}catch(e){}location.reload()">Сбросить кэш и перезагрузить</button>
+        </div>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
-

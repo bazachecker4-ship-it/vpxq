@@ -39,6 +39,12 @@
   --color-green: #397A55;
 }
 
+html {
+  background-color: #F4EBD8;
+  overscroll-behavior-y: contain;
+  -webkit-text-size-adjust: 100%;
+}
+
 /* Classic Russian Engineer's Squared Grid Notebook (5mm double-scale + warm rag paper) */
 body {
   background-color: #F4EBD8;
@@ -327,12 +333,35 @@ h1, h2, h3 {
 }
 
 /* Telegram Mini App & mobile safe-area helpers */
+.pt-safe-top {
+  padding-top: max(
+    env(safe-area-inset-top, 0px),
+    var(--tg-safe-area-inset-top, 0px),
+    var(--tg-content-safe-area-inset-top, 0px)
+  );
+}
+
 .pb-safe-bottom {
-  padding-bottom: max(env(safe-area-inset-bottom, 0px), var(--tg-safe-area-inset-bottom, 0px));
+  padding-bottom: max(
+    env(safe-area-inset-bottom, 0px),
+    var(--tg-safe-area-inset-bottom, 0px),
+    var(--tg-content-safe-area-inset-bottom, 0px)
+  );
 }
 
 .tg-viewport-root {
-  min-height: var(--tg-viewport-stable-height, 100vh);
+  min-height: var(--tg-viewport-stable-height, 100dvh);
+}
+
+.tg-miniapp-active button,
+.tg-miniapp-active a,
+.tg-miniapp-active select {
+  -webkit-tap-highlight-color: transparent;
+}
+
+.tg-miniapp-active .ink-btn-primary,
+.tg-miniapp-active .ink-btn-secondary {
+  min-height: 36px;
 }
 
 /* Mobile ergonomics & scaled down typography for small viewports */

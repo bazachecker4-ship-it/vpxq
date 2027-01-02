@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   ArrowUpDown,
@@ -8,6 +8,8 @@ import {
   ChevronUp,
   Clock,
   Copy,
+  Download,
+  ExternalLink,
   Eye,
   Gauge,
   Globe,
@@ -33,25 +35,34 @@ import {
   RuShieldSketch,
 } from './NotebookSketch';
 import { useToast } from './ToastContext';
-import { AgentChatWidget } from './AgentChatWidget';
-import { BandwidthProbePanel } from './BandwidthProbePanel';
-import { WorkerGovernorPanel } from './WorkerGovernorPanel';
 import { HandNotation } from './HandNotation';
-import { MarginScratchpad } from './MarginScratchpad';
 import { NodeLatencySparkline } from './NodeLatencySparkline';
+import { LazyOnView } from './LazyOnView';
+import { lazyWithRetry } from '../lib/lazyPreload';
 import { formatRuCount } from '../utils/ruFormat';
-import {
-  ALL_REAL_SOURCES,
-  GLOBAL_GITHUB_SOURCES,
-  RUSSIA_WHITELIST_SOURCES,
-} from '../data/realSourcesCatalog';
+import type { CatalogSourceEntry } from '../data/realSourcesCatalog';
+
+const BandwidthProbePanel = lazyWithRetry(() =>
+  import('./BandwidthProbePanel').then((m) => ({ default: m.BandwidthProbePanel }))
+);
+const AgentChatWidget = lazyWithRetry(() =>
+  import('./AgentChatWidget').then((m) => ({ default: m.AgentChatWidget }))
+);
+const WorkerGovernorPanel = lazyWithRetry(() =>
+  import('./WorkerGovernorPanel').then((m) => ({ default: m.WorkerGovernorPanel }))
+);
+const MarginScratchpad = lazyWithRetry(() =>
+  import('./MarginScratchpad').then((m) => ({ default: m.MarginScratchpad }))
+);
 import type {
   AgentChatMessage,
   AgentStreamEntry,
   AiNodeRecommendation,
   ChatTrialAction,
+  CurationPolicy,
   LivePresenceUser,
   PublicServerItem,
+  PublicTunnelStatus,
   SchedulerStatus,
   TelegramStatus,
   TrialInfo,
@@ -60,7 +71,11 @@ import type {
 
 interface Props {
   country: { countryCode: string; countryName: string; detectedFrom: string } | null;
+  selectedCountry?: string;
+  onSelectCountry?: (code: string) => void;
   trial: TrialInfo | null;
+  liveSubUrl?: string;
+  curationPolicy?: CurationPolicy | null;
   servers: PublicServerItem[];
   scheduler: SchedulerStatus | null;
   onlineCount: number;
@@ -71,6 +86,9 @@ interface Props {
   agentEntries: AgentStreamEntry[];
   geminiConfigured: boolean;
   telegramStatus: TelegramStatus | null;
+  tunnelStatus?: PublicTunnelStatus | null;
+  tunnelBusy?: boolean;
+  onRestartTunnel?: (provider?: 'localtunnel' | 'localhost.run') => Promise<void>;
   authorName: string;
   chatMessages: AgentChatMessage[];
   chatBusy: boolean;
@@ -117,10 +135,29 @@ const CLIENT_PRESETS = [
 ] as const;
 
 const POOL_MODES = [
-  { id: 'smart_ru', label: 'Умный РФ + TLS OK' },
+  { id: 'smart_country', label: 'По стране + TLS OK' },
+  { id: 'smart_ru', label: 'Умный РФ + WL' },
   { id: 'ru', label: 'Только РФ / WL' },
   { id: 'tls_only', label: 'Только TLS OK' },
   { id: 'all', label: 'Весь пул' },
+] as const;
+
+const COUNTRY_OPTIONS = [
+  { code: 'AUTO', label: 'Авто' },
+  { code: 'RU', label: 'RU' },
+  { code: 'DE', label: 'DE' },
+  { code: 'NL', label: 'NL' },
+  { code: 'FI', label: 'FI' },
+  { code: 'KZ', label: 'KZ' },
+  { code: 'TR', label: 'TR' },
+  { code: 'US', label: 'US' },
+  { code: 'GB', label: 'GB' },
+  { code: 'FR', label: 'FR' },
+  { code: 'PL', label: 'PL' },
+  { code: 'UA', label: 'UA' },
+  { code: 'JP', label: 'JP' },
+  { code: 'SG', label: 'SG' },
+  { code: 'ALL', label: 'Все' },
 ] as const;
 
 const FORMAT_MODES = [
@@ -149,7 +186,11 @@ function formatCountdown(totalSec: number): string {
 
 export const PublicHomeView: React.FC<Props> = ({
   country,
+  selectedCountry = 'AUTO',
+  onSelectCountry,
   trial,
+  liveSubUrl = '',
+  curationPolicy = null,
   servers,
   scheduler,
   onlineCount,
@@ -160,6 +201,9 @@ export const PublicHomeView: React.FC<Props> = ({
   agentEntries,
   geminiConfigured,
   telegramStatus,
+  tunnelStatus = null,
+  tunnelBusy = false,
+  onRestartTunnel,
   authorName,
   chatMessages,
   chatBusy,
@@ -187,11 +231,12 @@ export const PublicHomeView: React.FC<Props> = ({
 }) => {
   const { pushToast } = useToast();
 
-  // Filtered & Smart RU Universal Trial Subscription state
+  // Filtered & Country-Aware Live / 30-min Subscription state
+  const [linkMode, setLinkMode] = useState<'live' | 'trial'>('live');
   const [clientPreset, setClientPreset] = useState<string>('auto');
   const [formatOverride, setFormatOverride] = useState<string>('auto');
   const [trialProto, setTrialProto] = useState<string>('all');
-  const [poolMode, setPoolMode] = useState<'smart_ru' | 'ru' | 'tls_only' | 'all'>('smart_ru');
+  const [poolMode, setPoolMode] = useState<'smart_country' | 'smart_ru' | 'ru' | 'tls_only' | 'all'>('smart_country');
   const [subLimit, setSubLimit] = useState<number>(30);
   const [customSubName, setCustomSubName] = useState<string>('');
   const [dynamicQr, setDynamicQr] = useState<string | null>(null);
@@ -215,9 +260,34 @@ export const PublicHomeView: React.FC<Props> = ({
   // Bandwidth Probe state
   const [bwNodeId, setBwNodeId] = useState<string>('');
   const [bwNonce, setBwNonce] = useState<number>(0);
+  const [bwForceMount, setBwForceMount] = useState(false);
   const bwSectionRef = useRef<HTMLElement | null>(null);
 
+  // Lazily loaded GitHub sources catalog (keeps 56 KB off initial boot path)
+  const [catalogData, setCatalogData] = useState<{
+    all: CatalogSourceEntry[];
+    global: CatalogSourceEntry[];
+    russia: CatalogSourceEntry[];
+  } | null>(null);
+  const [catalogLoading, setCatalogLoading] = useState(false);
+
+  const ensureCatalogLoaded = useCallback(() => {
+    if (catalogData || catalogLoading) return;
+    setCatalogLoading(true);
+    import('../data/realSourcesCatalog')
+      .then((m) => {
+        setCatalogData({
+          all: m.ALL_REAL_SOURCES,
+          global: m.GLOBAL_GITHUB_SOURCES,
+          russia: m.RUSSIA_WHITELIST_SOURCES,
+        });
+      })
+      .catch(() => {})
+      .finally(() => setCatalogLoading(false));
+  }, [catalogData, catalogLoading]);
+
   const launchBandwidthProbeFor = useCallback((nodeId: string) => {
+    setBwForceMount(true);
     setBwNodeId(nodeId);
     setBwNonce((n) => n + 1);
     onHaptic?.('light');
@@ -255,9 +325,10 @@ export const PublicHomeView: React.FC<Props> = ({
       if (action.pool === 'ru') setPoolMode('ru');
       else if (action.pool === 'all') setPoolMode('all');
       else if (action.pool === 'tls_only') setPoolMode('tls_only');
-      else setPoolMode('smart_ru');
+      else if (action.pool === 'smart_ru') setPoolMode('smart_ru');
+      else setPoolMode('smart_country');
 
-      pushToast('Фильтры из чата применены к пробной подписке и QR.', 'ok');
+      pushToast('Фильтры из чата применены к подписке и QR.', 'ok');
       window.setTimeout(() => {
         document.getElementById('sec-trial')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       }, 60);
@@ -288,9 +359,12 @@ export const PublicHomeView: React.FC<Props> = ({
     }
   }, [onSendWsPing]);
 
+  // Initial RTT is already measured over the open WebSocket; skip extra startup HTTP ping burst.
   useEffect(() => {
-    void measurePing();
-  }, [measurePing]);
+    if (wsRttMs !== null && httpRttMs === null) {
+      setHttpRttMs(wsRttMs);
+    }
+  }, [wsRttMs, httpRttMs]);
 
   useEffect(() => {
     if (!trial) return;
@@ -315,23 +389,133 @@ export const PublicHomeView: React.FC<Props> = ({
     return () => window.clearInterval(timer);
   }, [trial, onRefreshTrial, pushToast]);
 
+  const effectiveCountryParam = useMemo(() => {
+    if (selectedCountry && selectedCountry !== 'AUTO') return selectedCountry;
+    if (country?.countryCode && country.countryCode !== 'UNK') return country.countryCode;
+    return '';
+  }, [selectedCountry, country?.countryCode]);
+
   const effectiveTrialUrl = useMemo(() => {
-    if (!trial?.url) return '';
+    const baseTarget = linkMode === 'live'
+      ? liveSubUrl || (typeof window !== 'undefined' ? `${window.location.origin}/sub/live` : '')
+      : trial?.url || '';
+    if (!baseTarget) return '';
     const params = new URLSearchParams();
+    if (effectiveCountryParam && effectiveCountryParam !== 'ALL') params.set('country', effectiveCountryParam);
     if (clientPreset !== 'auto') params.set('client', clientPreset);
     if (formatOverride !== 'auto') params.set('format', formatOverride);
     if (trialProto !== 'all') params.set('proto', trialProto);
-    if (poolMode !== 'smart_ru') params.set('pool', poolMode);
+    if (poolMode !== 'smart_country') params.set('pool', poolMode);
     if (subLimit !== 30) params.set('limit', String(subLimit));
     if (customSubName.trim()) params.set('name', customSubName.trim());
     const qs = params.toString();
-    return qs ? `${trial.url}?${qs}` : trial.url;
-  }, [trial?.url, clientPreset, formatOverride, trialProto, poolMode, subLimit, customSubName]);
+    return qs ? `${baseTarget}?${qs}` : baseTarget;
+  }, [linkMode, liveSubUrl, trial?.url, effectiveCountryParam, clientPreset, formatOverride, trialProto, poolMode, subLimit, customSubName]);
+
+  const isPreviewProxyHost = useMemo(() => {
+    try {
+      const host = new URL(effectiveTrialUrl).hostname;
+      return host.startsWith('ais-dev-') || host.startsWith('ais-pre-');
+    } catch {
+      return false;
+    }
+  }, [effectiveTrialUrl]);
+
+  const isTunnelDomain = useMemo(() => {
+    try {
+      const host = new URL(effectiveTrialUrl).hostname.toLowerCase();
+      return (
+        host.endsWith('.loca.lt') ||
+        host.endsWith('.localtunnel.me') ||
+        host.endsWith('.lhr.life') ||
+        host.endsWith('.localhost.run')
+      );
+    } catch {
+      return false;
+    }
+  }, [effectiveTrialUrl]);
+
+  const fetchDirectSubContent = useCallback(async () => {
+    const params = new URLSearchParams();
+    if (effectiveCountryParam) params.set('country', effectiveCountryParam);
+    if (linkMode === 'live') params.set('mode', 'live');
+    if (clientPreset !== 'auto') params.set('client', clientPreset);
+    if (formatOverride !== 'auto') params.set('format', formatOverride);
+    if (trialProto !== 'all') params.set('proto', trialProto);
+    params.set('pool', poolMode);
+    params.set('limit', String(subLimit));
+    if (customSubName.trim()) params.set('name', customSubName.trim());
+    const res = await fetch(`/api/public/trial/content?${params.toString()}`, { cache: 'no-store' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return (await res.json()) as {
+      data: string;
+      decodedText: string;
+      contentType: string;
+      resolvedFormat: string;
+      countryCode?: string;
+      filename: string;
+      nodeCount: number;
+      tlsOkCount: number;
+      ruPoolCount: number;
+      fallbackApplied: string | null;
+    };
+  }, [effectiveCountryParam, linkMode, clientPreset, formatOverride, trialProto, poolMode, subLimit, customSubName]);
+
+  const handleCopyDirectConfigs = useCallback(async () => {
+    try {
+      const payload = await fetchDirectSubContent();
+      if (!payload.nodeCount) {
+        pushToast('В пуле пока нет активных узлов для экспорта.', 'err');
+        return;
+      }
+      const textToCopy =
+        payload.resolvedFormat === 'clash' || payload.resolvedFormat === 'sing-box'
+          ? payload.data
+          : payload.decodedText;
+      await navigator.clipboard.writeText(textToCopy);
+      setCopiedKey('direct_configs');
+      onHaptic?.('success');
+      pushToast(
+        `Скопировано конфигов: ${payload.nodeCount} (${payload.resolvedFormat}). Можно импортировать из буфера обмена!`,
+        'ok'
+      );
+      window.setTimeout(() => setCopiedKey(null), 2000);
+    } catch {
+      onHaptic?.('error');
+      pushToast('Не удалось получить конфигурации для копирования.', 'err');
+    }
+  }, [fetchDirectSubContent, onHaptic, pushToast]);
+
+  const handleDownloadSubFile = useCallback(async () => {
+    try {
+      const payload = await fetchDirectSubContent();
+      if (!payload.nodeCount) {
+        pushToast('В пуле пока нет активных узлов для скачивания.', 'err');
+        return;
+      }
+      const blob = new Blob([payload.data], { type: payload.contentType || 'text/plain;charset=utf-8' });
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = payload.filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(blobUrl);
+      onHaptic?.('success');
+      pushToast(`Файл ${payload.filename} сохранён (${payload.nodeCount} узлов).`, 'ok');
+    } catch {
+      onHaptic?.('error');
+      pushToast('Не удалось скачать файл подписки.', 'err');
+    }
+  }, [fetchDirectSubContent, onHaptic, pushToast]);
 
   const loadSubscriptionPreview = useCallback(async () => {
     setPreviewBusy(true);
     try {
       const params = new URLSearchParams();
+      if (effectiveCountryParam) params.set('country', effectiveCountryParam);
+      if (linkMode === 'live') params.set('mode', 'live');
       if (clientPreset !== 'auto') params.set('client', clientPreset);
       if (formatOverride !== 'auto') params.set('format', formatOverride);
       if (trialProto !== 'all') params.set('proto', trialProto);
@@ -348,14 +532,14 @@ export const PublicHomeView: React.FC<Props> = ({
     } finally {
       setPreviewBusy(false);
     }
-  }, [clientPreset, formatOverride, trialProto, poolMode, subLimit, customSubName]);
+  }, [effectiveCountryParam, linkMode, clientPreset, formatOverride, trialProto, poolMode, subLimit, customSubName]);
 
   useEffect(() => {
     if (!previewOpen) return;
     void loadSubscriptionPreview();
   }, [previewOpen, loadSubscriptionPreview]);
 
-  // Regenerate QR dynamically when filtered URL differs from default
+  // Regenerate QR dynamically when filtered URL differs from default (debounced)
   useEffect(() => {
     if (!effectiveTrialUrl || !trial?.url) {
       setDynamicQr(null);
@@ -366,14 +550,17 @@ export const PublicHomeView: React.FC<Props> = ({
       return;
     }
     let cancelled = false;
-    fetch(`/api/public/qr?text=${encodeURIComponent(effectiveTrialUrl)}`)
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
-        if (!cancelled && data?.qrDataUrl) setDynamicQr(data.qrDataUrl);
-      })
-      .catch(() => {});
+    const timer = window.setTimeout(() => {
+      fetch(`/api/public/qr?text=${encodeURIComponent(effectiveTrialUrl)}`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (!cancelled && data?.qrDataUrl) setDynamicQr(data.qrDataUrl);
+        })
+        .catch(() => {});
+    }, 300);
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
   }, [effectiveTrialUrl, trial?.url]);
 
@@ -490,11 +677,16 @@ export const PublicHomeView: React.FC<Props> = ({
         return true;
       })
       .sort((a, b) => {
+        if (effectiveCountryParam && effectiveCountryParam !== 'ALL' && srvSortAsc) {
+          const matchA = a.countryCode.toUpperCase() === effectiveCountryParam || (effectiveCountryParam === 'RU' && a.isRuPool) ? 1 : 0;
+          const matchB = b.countryCode.toUpperCase() === effectiveCountryParam || (effectiveCountryParam === 'RU' && b.isRuPool) ? 1 : 0;
+          if (matchB !== matchA) return matchB - matchA;
+        }
         const la = a.latencyMs > 0 ? a.latencyMs : 99999;
         const lb = b.latencyMs > 0 ? b.latencyMs : 99999;
         return srvSortAsc ? la - lb : lb - la;
       });
-  }, [servers, srvSearch, srvProto, srvStatus, srvRuOnly, srvSortAsc]);
+  }, [servers, srvSearch, srvProto, srvStatus, srvRuOnly, srvSortAsc, effectiveCountryParam]);
 
   const filteredEntries = useMemo(() => {
     if (streamFilter === 'all') return agentEntries;
@@ -526,10 +718,13 @@ export const PublicHomeView: React.FC<Props> = ({
           Серверы ({servers.length})
         </button>
         <button
-          onClick={() => scrollToSection('sec-catalog')}
+          onClick={() => {
+            ensureCatalogLoaded();
+            scrollToSection('sec-catalog');
+          }}
           className="ink-btn-secondary px-2.5 py-1 whitespace-nowrap shrink-0 cursor-pointer"
         >
-          Источники ({ALL_REAL_SOURCES.length})
+          Источники{catalogData ? ` (${catalogData.all.length})` : ''}
         </button>
       </div>
 
@@ -607,17 +802,45 @@ export const PublicHomeView: React.FC<Props> = ({
 
         {/* Crisp horizontal telemetry strip (zero pills) */}
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 font-mono text-xs">
-          <div className="space-y-0.5">
+          <div className="space-y-1">
             <div className="text-[#252525]/55 flex items-center gap-1.5">
               <Globe className="w-3.5 h-3.5 text-[#174A83]" />
               Ваша страна
             </div>
             <div className="text-sm font-semibold text-[#174A83]">
-              {country ? `${country.countryName}${country.countryCode !== 'UNK' ? ` (${country.countryCode})` : ''}` : '—'}
+              {selectedCountry !== 'AUTO'
+                ? selectedCountry === 'ALL'
+                  ? 'Все страны'
+                  : `Выбрано: ${selectedCountry}`
+                : country
+                ? `${country.countryName}${country.countryCode !== 'UNK' ? ` (${country.countryCode})` : ''}`
+                : '—'}
             </div>
-            <div className="text-[10px] text-[#252525]/55">
-              {country?.detectedFrom === 'unavailable' ? 'Прокси не передал geo-заголовок' : `Заголовок: ${country?.detectedFrom || '—'}`}
-            </div>
+            {onSelectCountry ? (
+              <select
+                value={selectedCountry}
+                onChange={(e) => {
+                  onSelectCountry(e.target.value);
+                  onHaptic?.('light');
+                }}
+                aria-label="Выбор страны для подбора серверов"
+                className="bg-transparent border border-dashed border-[#174A83]/45 rounded px-1.5 py-0.5 text-[11px] font-mono text-[#174A83] cursor-pointer"
+              >
+                {COUNTRY_OPTIONS.map((c) => (
+                  <option key={c.code} value={c.code}>
+                    {c.code === 'AUTO'
+                      ? `Авто${country?.countryCode && country.countryCode !== 'UNK' ? ` (${country.countryCode})` : ''}`
+                      : c.code === 'ALL'
+                      ? 'Все страны'
+                      : c.label}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <div className="text-[10px] text-[#252525]/55">
+                {country?.detectedFrom === 'unavailable' ? 'Прокси не передал geo-заголовок' : `Заголовок: ${country?.detectedFrom || '—'}`}
+              </div>
+            )}
           </div>
 
           <div className="space-y-0.5">
@@ -674,12 +897,30 @@ export const PublicHomeView: React.FC<Props> = ({
         </div>
       </section>
 
-      {/* Interactive Concurrency Governor & Parallel Background Tasks (20 improvements) */}
-      <WorkerGovernorPanel
-        schedulerStatus={scheduler}
-        onRefreshScheduler={onRefreshOverview}
-        onOpenMiniBrowser={onOpenMiniBrowser}
-      />
+      {/* Interactive Concurrency Governor & Parallel Background Tasks (lazy on scroll) */}
+      <LazyOnView
+        fallback={
+          <div className="notebook-card-dashed p-4 font-notes text-sm text-[#174A83]/75 flex items-center gap-2">
+            <Activity className="w-4 h-4 shrink-0 animate-pulse" />
+            <span>Панель фоновых потоков подгружается по мере прокрутки…</span>
+          </div>
+        }
+      >
+        <Suspense
+          fallback={
+            <div className="notebook-card-dashed p-4 font-notes text-sm text-[#174A83]/75 flex items-center gap-2">
+              <RefreshCw className="w-4 h-4 shrink-0 animate-spin" />
+              <span>Загрузка панели фоновых потоков…</span>
+            </div>
+          }
+        >
+          <WorkerGovernorPanel
+            schedulerStatus={scheduler}
+            onRefreshScheduler={onRefreshOverview}
+            onOpenMiniBrowser={onOpenMiniBrowser}
+          />
+        </Suspense>
+      </LazyOnView>
 
       {/* 30-Minute Rotating Smart Universal Trial Subscription + Dynamic QR Code + Live Preview */}
       <section id="sec-trial" className="notebook-card p-5 sm:p-6 scroll-mt-28 lg:scroll-mt-20">
@@ -688,19 +929,63 @@ export const PublicHomeView: React.FC<Props> = ({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <div className="flex flex-wrap items-center gap-2">
-                  <p className="font-script text-sm text-[#174A83]">Ротация каждые 30 мин (+5 мин окно совместимости)</p>
-                  <InkStampSeal label="РФ + TLS OK по умолчанию" tone="green" />
+                  <p className="font-script text-sm text-[#174A83]">
+                    {linkMode === 'live'
+                      ? 'Постоянная ссылка /sub/live — сразу отдаёт конфиги под вашу страну'
+                      : 'Ротация каждые 30 мин (+5 мин окно совместимости)'}
+                  </p>
+                  <InkStampSeal
+                    label={effectiveCountryParam && effectiveCountryParam !== 'ALL' ? `Страна: ${effectiveCountryParam} + TLS` : 'Умный подбор + TLS'}
+                    tone="green"
+                  />
                 </div>
                 <h3 className="font-handwriting text-3xl font-bold text-[#174A83] flex items-center gap-2">
                   Универсальная ссылка подписки
                   <HandDrawnArrow className="hidden lg:inline-block w-9 h-5 opacity-75" />
                 </h3>
               </div>
-              <div className="flex items-center gap-2 font-mono text-sm text-[#C34438] font-semibold tabular-nums">
-                <Clock className="w-4 h-4" />
-                <span>смена через {formatCountdown(secondsLeft)}</span>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="inline-flex items-center border border-dashed border-[#174A83]/45 rounded overflow-hidden font-notes text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setLinkMode('live')}
+                    className={`px-2.5 py-1 cursor-pointer transition-colors ${
+                      linkMode === 'live' ? 'bg-[#174A83] text-[#F4EBD8] font-semibold' : 'text-[#174A83] hover:bg-[#174A83]/10'
+                    }`}
+                  >
+                    Постоянная (/sub/live)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setLinkMode('trial')}
+                    className={`px-2.5 py-1 cursor-pointer transition-colors ${
+                      linkMode === 'trial' ? 'bg-[#174A83] text-[#F4EBD8] font-semibold' : 'text-[#174A83] hover:bg-[#174A83]/10'
+                    }`}
+                  >
+                    Временная (30 мин)
+                  </button>
+                </div>
+                {linkMode === 'trial' && (
+                  <div className="flex items-center gap-1.5 font-mono text-xs text-[#C34438] font-semibold tabular-nums">
+                    <Clock className="w-3.5 h-3.5" />
+                    <span>{formatCountdown(secondsLeft)}</span>
+                  </div>
+                )}
               </div>
             </div>
+
+            {curationPolicy && (
+              <div className="border border-dashed border-[#397A55]/45 rounded px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] text-[#252525]/80">
+                <span>
+                  ИИ-куратор: пинг ≤ <strong className="text-[#397A55]">{curationPolicy.maxLatencyMs ?? '∞'} ms</strong> · автоочистка offline: <strong>{curationPolicy.autoPruneOffline ? 'вкл' : 'выкл'}</strong> · удалено: <strong>{curationPolicy.removedCountTotal}</strong> · добавлено: <strong>{curationPolicy.addedCountTotal}</strong>
+                </span>
+                {curationPolicy.lastCuratedSummary && (
+                  <span className="text-[#174A83] truncate max-w-full" title={curationPolicy.lastCuratedSummary}>
+                    {curationPolicy.lastCuratedSummary}
+                  </span>
+                )}
+              </div>
+            )}
 
             <div className="flex flex-col sm:flex-row gap-3">
               <div className="border border-dashed border-[#174A83]/50 px-4 py-2.5 rounded flex items-center justify-between gap-3 sm:w-52 shrink-0">
@@ -708,14 +993,14 @@ export const PublicHomeView: React.FC<Props> = ({
                   <div className="font-notes text-xs text-[#252525]/65">Код доступа</div>
                   <div className="font-mono text-xl font-bold tracking-widest text-[#174A83] tabular-nums">
                     <HandNotation type="circle" color="#C34438" strokeWidth={1.5} padding={[3, 8]} delayMs={450}>
-                      {trial?.shortCode || '—'}
+                      {linkMode === 'live' ? 'LIVE' : trial?.shortCode || '—'}
                     </HandNotation>
                   </div>
                 </div>
                 <button
-                  onClick={() => void copyText('code', trial?.shortCode || '', 'Код подписки скопирован.')}
+                  onClick={() => void copyText('code', linkMode === 'live' ? effectiveTrialUrl : trial?.shortCode || '', linkMode === 'live' ? 'Постоянная ссылка скопирована.' : 'Код подписки скопирован.')}
                   className="p-2 text-[#174A83] hover:bg-[#174A83]/10 rounded cursor-pointer"
-                  title="Скопировать код"
+                  title="Скопировать"
                 >
                   {copiedKey === 'code' ? <Check className="w-4 h-4 text-[#397A55]" /> : <Copy className="w-4 h-4" />}
                 </button>
@@ -723,7 +1008,9 @@ export const PublicHomeView: React.FC<Props> = ({
 
               <div className="flex-1 min-w-0 border border-dashed border-[#174A83]/50 px-3 py-2.5 rounded flex items-center justify-between gap-2">
                 <div className="min-w-0">
-                  <div className="font-notes text-xs text-[#252525]/65">Универсальная ссылка</div>
+                  <div className="font-notes text-xs text-[#252525]/65">
+                    {linkMode === 'live' ? 'Прямая ссылка для клиентов (без ротации)' : 'Временная 30-мин ссылка'}
+                  </div>
                   <div className="font-mono text-xs text-[#252525] truncate" title={effectiveTrialUrl}>
                     {effectiveTrialUrl || 'Генерация ссылки…'}
                   </div>
@@ -749,8 +1036,200 @@ export const PublicHomeView: React.FC<Props> = ({
               </div>
             </div>
 
-            {/* Smart Pool + Client Preset + Format + Protocol controls */}
+            {isPreviewProxyHost && (
+              <div className="border border-dashed border-[#C34438]/60 bg-[#C34438]/5 rounded px-3 py-2 font-notes text-xs sm:text-sm text-[#252525] space-y-1.5">
+                <p className="text-[#C34438] font-semibold">
+                  Превью-домен защищён авторизацией (302 → /__cookie_check.html)
+                </p>
+                <p className="text-[#252525]/80">
+                  Внешние VPN-клиенты (Happ, v2rayNG, Hiddify, Clash, sing-box) при открытии этой ссылки получают HTML-страницу входа вместо конфигов.{' '}
+                  {tunnelStatus?.connecting || tunnelBusy
+                    ? 'Подключаем и проверяем домен LocalTunnel — ссылка обновится автоматически…'
+                    : 'Подключите проверенный домен LocalTunnel или импортируйте конфиги прямо сейчас:'}
+                </p>
+                {tunnelStatus?.lastError && (
+                  <p className="text-[11px] font-mono text-[#C34438]">
+                    {tunnelStatus.lastError}
+                  </p>
+                )}
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  {onRestartTunnel && (
+                    <button
+                      type="button"
+                      disabled={tunnelBusy}
+                      onClick={() => void onRestartTunnel()}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 ink-btn-primary text-xs sm:text-sm cursor-pointer whitespace-nowrap disabled:opacity-55"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${tunnelStatus?.connecting || tunnelBusy ? 'animate-spin' : ''}`} />
+                      <span>
+                        {tunnelStatus?.connecting || tunnelBusy
+                          ? 'Проверяем LocalTunnel…'
+                          : 'Подключить проверенный туннель'}
+                      </span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyDirectConfigs()}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 ink-btn-secondary text-xs sm:text-sm cursor-pointer whitespace-nowrap"
+                  >
+                    {copiedKey === 'direct_configs' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    {copiedKey === 'direct_configs' ? 'Ключи скопированы' : 'Скопировать ключи (из буфера)'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleDownloadSubFile()}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 ink-btn-secondary text-xs sm:text-sm cursor-pointer whitespace-nowrap"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Скачать файл подписки</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {!isPreviewProxyHost && (
+              <div
+                className={
+                  isTunnelDomain && tunnelStatus?.active && tunnelStatus.url
+                    ? 'border border-dashed border-[#397A55]/60 bg-[#397A55]/5 rounded px-3 py-2 font-notes text-xs sm:text-sm text-[#252525] space-y-1.5'
+                    : 'space-y-2'
+                }
+              >
+                {isTunnelDomain && tunnelStatus?.active && tunnelStatus.url && (
+                  <>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[#397A55] font-semibold inline-flex items-center gap-1.5">
+                        <Globe className="w-3.5 h-3.5 shrink-0" />
+                        {tunnelStatus.provider === 'localtunnel' ? 'LocalTunnel' : 'Резервный туннель'} активен и проверен (HTTP 200)
+                      </span>
+                      <span className="font-mono text-[11px] text-[#174A83]">
+                        {tunnelStatus.url.replace(/^https:\/\//, '')}
+                      </span>
+                    </div>
+                    <p className="text-[#252525]/80">
+                      Ссылка проверена и отдаёт конфиги напрямую (Happ, v2rayNG, Hiddify, Clash, sing-box) без авторизации прокси.
+                      {tunnelStatus.provider === 'localtunnel' &&
+                        !tunnelStatus.exactSubdomain &&
+                        tunnelStatus.requestedSubdomain && (
+                          <span className="block text-[11px] text-[#174A83]/80 mt-0.5">
+                            Примечание: субдомен <code>{tunnelStatus.requestedSubdomain}</code> на публичном loca.lt был занят, поэтому выдан свободный рабочий адрес.
+                          </span>
+                        )}
+                      {tunnelStatus.provider === 'localtunnel' && (
+                        <span className="block text-[11px] text-[#252525]/75 mt-1">
+                          <strong>VPN-клиенты</strong> (Happ, v2rayNG, Hiddify, Clash, sing-box) обходят экран <code>loca.lt</code> автоматически без пароля. Если браузер показал «Are you the tunnel host?» (1 раз в 7 дней на IP), вставьте пароль туннеля
+                          {tunnelStatus.tunnelPassword ? (
+                            <>
+                              {' '}
+                              <code className="font-mono text-[#174A83] font-semibold">{tunnelStatus.tunnelPassword}</code>
+                            </>
+                          ) : null}{' '}
+                          или переключитесь на <code>localhost.run</code> (открывается в браузере без пароля).
+                        </span>
+                      )}
+                    </p>
+                  </>
+                )}
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyDirectConfigs()}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 ink-btn-secondary text-xs sm:text-sm cursor-pointer whitespace-nowrap"
+                  >
+                    {copiedKey === 'direct_configs' ? <Check className="w-3.5 h-3.5 text-[#397A55]" /> : <Copy className="w-3.5 h-3.5" />}
+                    <span>{copiedKey === 'direct_configs' ? 'Ключи скопированы' : 'Скопировать ключи'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleDownloadSubFile()}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 ink-btn-secondary text-xs sm:text-sm cursor-pointer whitespace-nowrap"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Скачать файл</span>
+                  </button>
+                  {tunnelStatus?.provider === 'localtunnel' && tunnelStatus.tunnelPassword && (
+                    <button
+                      type="button"
+                      onClick={() => void copyText('tunnel_pass', tunnelStatus.tunnelPassword!, 'Пароль туннеля скопирован.')}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 border border-dashed border-[#174A83]/55 text-[#174A83] rounded hover:bg-[#174A83]/5 text-xs cursor-pointer whitespace-nowrap"
+                      title="Пароль для экрана «Are you the tunnel host?» при открытии в браузере"
+                    >
+                      {copiedKey === 'tunnel_pass' ? <Check className="w-3.5 h-3.5 text-[#397A55]" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>Пароль: {tunnelStatus.tunnelPassword}</span>
+                    </button>
+                  )}
+                  {tunnelStatus?.active && tunnelStatus.url && (
+                    <a
+                      href={tunnelStatus.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 ink-btn-secondary text-xs sm:text-sm whitespace-nowrap"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>Открыть сайт / вход по домену</span>
+                    </a>
+                  )}
+                  {onRestartTunnel && (
+                    <button
+                      type="button"
+                      disabled={tunnelBusy}
+                      onClick={() => void onRestartTunnel()}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 border border-dashed border-[#174A83]/45 text-[#174A83] rounded hover:bg-[#174A83]/5 text-xs cursor-pointer whitespace-nowrap disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${tunnelBusy ? 'animate-spin' : ''}`} />
+                      <span>Обновить домен</span>
+                    </button>
+                  )}
+                  {onRestartTunnel && (
+                    <button
+                      type="button"
+                      disabled={tunnelBusy}
+                      onClick={() =>
+                        void onRestartTunnel(tunnelStatus?.provider === 'localtunnel' ? 'localhost.run' : 'localtunnel')
+                      }
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 border border-dashed border-[#6B4C9A]/50 text-[#6B4C9A] rounded hover:bg-[#6B4C9A]/5 text-xs cursor-pointer whitespace-nowrap disabled:opacity-50"
+                      title="Переключить внешний провайдер туннеля"
+                    >
+                      <Globe className="w-3.5 h-3.5" />
+                      <span>
+                        {tunnelStatus?.provider === 'localtunnel'
+                          ? 'Без пароля в браузере (localhost.run)'
+                          : 'Вернуть LocalTunnel'}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Smart Pool + Country + Client Preset + Format + Protocol controls */}
             <div className="space-y-2.5 pt-1 font-notes text-sm">
+              {onSelectCountry && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[#252525]/70 mr-1">Страна:</span>
+                  {COUNTRY_OPTIONS.slice(0, 10).map((c) => (
+                    <button
+                      key={c.code}
+                      type="button"
+                      onClick={() => {
+                        onSelectCountry(c.code);
+                        onHaptic?.('light');
+                      }}
+                      className={`px-2 py-0.5 rounded border cursor-pointer whitespace-nowrap font-mono text-xs transition-colors ${
+                        selectedCountry === c.code
+                          ? 'border-[#C34438] text-[#C34438] font-bold pen-underline'
+                          : 'border-dashed border-[#C34438]/35 text-[#252525]/80 hover:border-[#C34438]'
+                      }`}
+                    >
+                      {c.code === 'AUTO'
+                        ? `Авто${country?.countryCode && country.countryCode !== 'UNK' ? ` (${country.countryCode})` : ''}`
+                        : c.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="text-[#252525]/70 mr-1">Режим пула:</span>
                 {POOL_MODES.map((m) => (
@@ -902,10 +1381,15 @@ export const PublicHomeView: React.FC<Props> = ({
                   <>
                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[10px]">
                       <div>Формат: <strong className="text-[#174A83]">{previewData.resolvedFormat}</strong></div>
-                      <div>Узлов в выдаче: <strong>{previewData.nodeCount}</strong> (TLS: {previewData.tlsOkCount}, РФ: {previewData.ruPoolCount})</div>
-                      <div>ETag: <strong className="truncate">{previewData.etag}</strong></div>
+                      <div>Страна: <strong className="text-[#C34438]">{previewData.countryCode || previewData.headersPreview['X-Nexus-Country'] || 'ALL'}</strong></div>
+                      <div>Узлов: <strong>{previewData.nodeCount}</strong> (TLS: {previewData.tlsOkCount}, РФ: {previewData.ruPoolCount})</div>
                       <div>Кэш: <strong className={previewData.cacheHit ? 'text-[#397A55]' : 'text-[#174A83]'}>{previewData.cacheHit ? 'HIT' : 'FRESH'}</strong></div>
                     </div>
+                    {previewData.headersPreview['X-Nexus-Fallback-Applied'] && (
+                      <div className="text-[10px] text-[#C34438] font-notes">
+                        Применён резервный подбор ({previewData.headersPreview['X-Nexus-Fallback-Applied']}), чтобы подписка не была пустой.
+                      </div>
+                    )}
                     <div className="text-[10px] text-[#252525]/70 space-y-0.5">
                       <div>
                         Заголовки: <code>Profile-Update-Interval: {previewData.headersPreview['Profile-Update-Interval']}</code> ·{' '}
@@ -1090,28 +1574,46 @@ export const PublicHomeView: React.FC<Props> = ({
           </div>
         </div>
 
-        {/* Interactive Conversational AI Agent Chat */}
+        {/* Interactive Conversational AI Agent Chat (lazy on scroll) */}
         <div className="lg:col-span-5">
-          <AgentChatWidget
-            messages={chatMessages}
-            busy={chatBusy}
-            geminiConfigured={geminiConfigured}
-            authorName={authorName}
-            isMiniApp={isMiniApp}
-            mode="embedded"
-            onSend={onSendChat}
-            onReset={onResetChat}
-            onCopyText={copyText}
-            onShareUrl={
-              onShareUrl
-                ? (url, text) => {
-                    void onShareUrl(url, text);
-                  }
-                : undefined
+          <LazyOnView
+            fallback={
+              <div className="notebook-card-dashed p-5 font-notes text-sm text-[#174A83]/75 flex items-center gap-2">
+                <Bot className="w-4 h-4 shrink-0 animate-pulse" />
+                <span>Чат с ИИ-агентом дозагружается по мере работы…</span>
+              </div>
             }
-            onApplyTrialAction={applyChatTrialAction}
-            onHaptic={onHaptic}
-          />
+          >
+            <Suspense
+              fallback={
+                <div className="notebook-card-dashed p-5 font-notes text-sm text-[#174A83]/75 flex items-center gap-2">
+                  <RefreshCw className="w-4 h-4 shrink-0 animate-spin" />
+                  <span>Открываем чат с ИИ-агентом…</span>
+                </div>
+              }
+            >
+              <AgentChatWidget
+                messages={chatMessages}
+                busy={chatBusy}
+                geminiConfigured={geminiConfigured}
+                authorName={authorName}
+                isMiniApp={isMiniApp}
+                mode="embedded"
+                onSend={onSendChat}
+                onReset={onResetChat}
+                onCopyText={copyText}
+                onShareUrl={
+                  onShareUrl
+                    ? (url, text) => {
+                        void onShareUrl(url, text);
+                      }
+                    : undefined
+                }
+                onApplyTrialAction={applyChatTrialAction}
+                onHaptic={onHaptic}
+              />
+            </Suspense>
+          </LazyOnView>
         </div>
       </section>
 
@@ -1390,93 +1892,207 @@ export const PublicHomeView: React.FC<Props> = ({
         </div>
       </section>
 
-      {/* Bandwidth Probe Module with Peak Speed Recharts Graph */}
+      {/* Bandwidth Probe Module (lazy-loaded on scroll/demand so recharts stays off startup critical path) */}
       <section id="sec-bandwidth-probe" ref={bwSectionRef} className="scroll-mt-28 lg:scroll-mt-20">
-        <BandwidthProbePanel
-          nodes={servers}
-          selectedNodeId={bwNodeId || servers[0]?.id || ''}
-          onSelectNodeId={setBwNodeId}
-          autoRunNonce={bwNonce}
-          onTestCompleted={() => void onRefreshOverview()}
-        />
-      </section>
-
-      {/* Verified Real GitHub Sources Catalog (Public Preview) */}
-      <section id="sec-catalog" className="notebook-card p-5 space-y-4 scroll-mt-28 lg:scroll-mt-20">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div>
-            <p className="font-script text-sm text-[#174A83]">Открытые списки (HTTP 200 проверены)</p>
-            <h3 className="font-handwriting text-2xl font-bold text-[#174A83]">
-              Каталог реальных источников GitHub ({ALL_REAL_SOURCES.length})
-            </h3>
-            <p className="font-notes text-sm text-[#252525]/70">
-              {RUSSIA_WHITELIST_SOURCES.length} для РФ и обхода белых списков · {GLOBAL_GITHUB_SOURCES.length} глобальных
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2 font-notes text-sm">
-            <button
-              onClick={() => setCatalogFilter('russia_whitelist')}
-              className={`px-3 py-1 rounded border cursor-pointer ${
-                catalogFilter === 'russia_whitelist'
-                  ? 'border-[#C34438] text-[#C34438] font-semibold wavy-ink-underline-red'
-                  : 'border-dashed border-[#C34438]/45 text-[#C34438]/85 hover:border-[#C34438]'
-              }`}
-            >
-              РФ / Белые списки ({RUSSIA_WHITELIST_SOURCES.length})
-            </button>
-            <button
-              onClick={() => setCatalogFilter('global')}
-              className={`px-3 py-1 rounded border cursor-pointer ${
-                catalogFilter === 'global'
-                  ? 'border-[#174A83] text-[#174A83] font-semibold wavy-ink-underline'
-                  : 'border-dashed border-[#174A83]/40 text-[#174A83]/85 hover:border-[#174A83]'
-              }`}
-            >
-              Global ({GLOBAL_GITHUB_SOURCES.length})
-            </button>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 font-notes text-sm">
-          {(catalogFilter === 'russia_whitelist' ? RUSSIA_WHITELIST_SOURCES : GLOBAL_GITHUB_SOURCES)
-            .slice(0, catalogExpanded ? 50 : 9)
-            .map((entry) => (
-              <a
-                key={entry.id}
-                href={entry.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="border border-dashed border-[#174A83]/40 p-3 rounded hover:border-[#174A83] hover:border-solid transition-colors space-y-1 block"
+        <LazyOnView
+          forceMount={bwForceMount}
+          fallback={
+            <div className="notebook-card-dashed p-5 font-notes text-sm text-[#174A83]/75 flex items-center justify-between gap-2">
+              <span className="flex items-center gap-2">
+                <Gauge className="w-4 h-4 shrink-0" />
+                <span>Замер скорости (Bandwidth Probe) загрузится при прокрутке</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setBwForceMount(true)}
+                className="ink-btn-secondary px-2.5 py-1 text-xs cursor-pointer"
               >
-                <div className="font-semibold text-[#174A83] truncate">{entry.name}</div>
-                <div className="font-notes text-sm text-[#252525]/80 line-clamp-2">{entry.description}</div>
-                <div className="font-mono text-[10px] text-[#252525]/55 truncate">{entry.repo}</div>
-              </a>
-            ))}
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-1 font-mono text-xs">
-          <button
-            onClick={() => setCatalogExpanded((prev) => !prev)}
-            className="text-[#174A83] underline cursor-pointer"
+                Открыть
+              </button>
+            </div>
+          }
+        >
+          <Suspense
+            fallback={
+              <div className="notebook-card-dashed p-5 font-notes text-sm text-[#174A83]/75 flex items-center gap-2">
+                <Gauge className="w-4 h-4 animate-pulse shrink-0" />
+                <span>Дозагрузка модуля замера скорости (Bandwidth Probe)…</span>
+              </div>
+            }
           >
-            {catalogExpanded
-              ? 'Свернуть список'
-              : `Показать все ${catalogFilter === 'russia_whitelist' ? RUSSIA_WHITELIST_SOURCES.length : GLOBAL_GITHUB_SOURCES.length} источников`}
-          </button>
-          <button
-            onClick={onOpenCabinet}
-            className="text-[#174A83] underline cursor-pointer"
-          >
-            Импортировать и собрать в кабинете →
-          </button>
-        </div>
+            <BandwidthProbePanel
+              nodes={servers}
+              selectedNodeId={bwNodeId || servers[0]?.id || ''}
+              onSelectNodeId={setBwNodeId}
+              autoRunNonce={bwNonce}
+              onTestCompleted={() => void onRefreshOverview()}
+            />
+          </Suspense>
+        </LazyOnView>
       </section>
 
-      {/* Interactive Handwritten Margin Scratchpad (Perfect-Freehand) */}
+      {/* Verified Real GitHub Sources Catalog (Public Preview — lazily imported on view) */}
+      <section id="sec-catalog" className="notebook-card p-5 space-y-4 scroll-mt-28 lg:scroll-mt-20">
+        <LazyOnView
+          forceMount={Boolean(catalogData || catalogLoading)}
+          fallback={
+            <div className="flex flex-wrap items-center justify-between gap-2 font-notes text-sm text-[#174A83]/80">
+              <span>Каталог реальных источников GitHub загрузится при прокрутке</span>
+              <button
+                type="button"
+                onClick={ensureCatalogLoaded}
+                className="ink-btn-secondary px-2.5 py-1 text-xs cursor-pointer"
+              >
+                Показать каталог
+              </button>
+            </div>
+          }
+        >
+          <CatalogAutoLoader
+            catalogData={catalogData}
+            catalogLoading={catalogLoading}
+            ensureCatalogLoaded={ensureCatalogLoaded}
+            catalogFilter={catalogFilter}
+            setCatalogFilter={setCatalogFilter}
+            catalogExpanded={catalogExpanded}
+            setCatalogExpanded={setCatalogExpanded}
+            onOpenCabinet={onOpenCabinet}
+          />
+        </LazyOnView>
+      </section>
+
+      {/* Interactive Handwritten Margin Scratchpad (lazy-loaded on scroll) */}
       <section aria-label="Поля тетради для рукописных заметок">
-        <MarginScratchpad />
+        <LazyOnView
+          fallback={
+            <div className="notebook-card-dashed p-4 font-notes text-sm text-[#174A83]/70">
+              Поля для рукописных заметок дозагружаются при прокрутке…
+            </div>
+          }
+        >
+          <Suspense
+            fallback={
+              <div className="notebook-card-dashed p-4 font-notes text-sm text-[#174A83]/70">
+                Загрузка полотна заметок…
+              </div>
+            }
+          >
+            <MarginScratchpad />
+          </Suspense>
+        </LazyOnView>
       </section>
+    </div>
+  );
+};
+
+interface CatalogAutoLoaderProps {
+  catalogData: {
+    all: CatalogSourceEntry[];
+    global: CatalogSourceEntry[];
+    russia: CatalogSourceEntry[];
+  } | null;
+  catalogLoading: boolean;
+  ensureCatalogLoaded: () => void;
+  catalogFilter: 'russia_whitelist' | 'global';
+  setCatalogFilter: (v: 'russia_whitelist' | 'global') => void;
+  catalogExpanded: boolean;
+  setCatalogExpanded: React.Dispatch<React.SetStateAction<boolean>>;
+  onOpenCabinet: () => void;
+}
+
+const CatalogAutoLoader: React.FC<CatalogAutoLoaderProps> = ({
+  catalogData,
+  catalogLoading,
+  ensureCatalogLoaded,
+  catalogFilter,
+  setCatalogFilter,
+  catalogExpanded,
+  setCatalogExpanded,
+  onOpenCabinet,
+}) => {
+  useEffect(() => {
+    if (!catalogData && !catalogLoading) {
+      ensureCatalogLoaded();
+    }
+  }, [catalogData, catalogLoading, ensureCatalogLoaded]);
+
+  if (!catalogData) {
+    return (
+      <div className="flex items-center gap-2 font-notes text-sm text-[#174A83]/80">
+        <RefreshCw className="w-4 h-4 animate-spin shrink-0" />
+        <span>Подгружаем каталог проверенных источников GitHub…</span>
+      </div>
+    );
+  }
+
+  const list = catalogFilter === 'russia_whitelist' ? catalogData.russia : catalogData.global;
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <p className="font-script text-sm text-[#174A83]">Открытые списки (HTTP 200 проверены)</p>
+          <h3 className="font-handwriting text-2xl font-bold text-[#174A83]">
+            Каталог реальных источников GitHub ({catalogData.all.length})
+          </h3>
+          <p className="font-notes text-sm text-[#252525]/70">
+            {catalogData.russia.length} для РФ и обхода белых списков · {catalogData.global.length} глобальных
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 font-notes text-sm">
+          <button
+            onClick={() => setCatalogFilter('russia_whitelist')}
+            className={`px-3 py-1 rounded border cursor-pointer ${
+              catalogFilter === 'russia_whitelist'
+                ? 'border-[#C34438] text-[#C34438] font-semibold wavy-ink-underline-red'
+                : 'border-dashed border-[#C34438]/45 text-[#C34438]/85 hover:border-[#C34438]'
+            }`}
+          >
+            РФ / Белые списки ({catalogData.russia.length})
+          </button>
+          <button
+            onClick={() => setCatalogFilter('global')}
+            className={`px-3 py-1 rounded border cursor-pointer ${
+              catalogFilter === 'global'
+                ? 'border-[#174A83] text-[#174A83] font-semibold wavy-ink-underline'
+                : 'border-dashed border-[#174A83]/40 text-[#174A83]/85 hover:border-[#174A83]'
+            }`}
+          >
+            Global ({catalogData.global.length})
+          </button>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 font-notes text-sm">
+        {list.slice(0, catalogExpanded ? 50 : 9).map((entry) => (
+          <a
+            key={entry.id}
+            href={entry.url}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="border border-dashed border-[#174A83]/40 p-3 rounded hover:border-[#174A83] hover:border-solid transition-colors space-y-1 block"
+          >
+            <div className="font-semibold text-[#174A83] truncate">{entry.name}</div>
+            <div className="font-notes text-sm text-[#252525]/80 line-clamp-2">{entry.description}</div>
+            <div className="font-mono text-[10px] text-[#252525]/55 truncate">{entry.repo}</div>
+          </a>
+        ))}
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-1 font-mono text-xs">
+        <button
+          onClick={() => setCatalogExpanded((prev) => !prev)}
+          className="text-[#174A83] underline cursor-pointer"
+        >
+          {catalogExpanded ? 'Свернуть список' : `Показать все ${list.length} источников`}
+        </button>
+        <button
+          onClick={onOpenCabinet}
+          className="text-[#174A83] underline cursor-pointer"
+        >
+          Импортировать и собрать в кабинете →
+        </button>
+      </div>
     </div>
   );
 };

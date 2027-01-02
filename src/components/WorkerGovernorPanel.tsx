@@ -40,7 +40,11 @@ export const WorkerGovernorPanel: React.FC<WorkerGovernorPanelProps> = ({
   }, [schedulerStatus]);
 
   useEffect(() => {
-    const timer = setInterval(fetchTelemetry, 6000);
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void fetchTelemetry();
+      }
+    }, 20_000);
     return () => clearInterval(timer);
   }, []);
 

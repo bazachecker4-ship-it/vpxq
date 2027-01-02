@@ -13,6 +13,7 @@ import { workerPool } from './workerPool.ts';
  */
 class BackgroundScheduler {
   private timer: NodeJS.Timeout | null = null;
+  private watchdogTimer: NodeJS.Timeout | null = null;
   private active = false;
   private runningNow = false;
   private lastRunAt: string | null = null;
@@ -41,14 +42,19 @@ class BackgroundScheduler {
   }
 
   public start(): SchedulerStatus {
-    if (this.active) return this.getStatus();
+    if (this.active) {
+      this.ensureWatchdog();
+      if (!this.timer && !this.runningNow) this.scheduleNextTick();
+      return this.getStatus();
+    }
     this.active = true;
     this.scheduleNextTick();
+    this.ensureWatchdog();
     realtimeHub.pushAgentEntry({
       kind: 'result',
       agent: 'SCHEDULER',
-      title: 'Фоновый планировщик запущен',
-      message: `Интервал: каждые ${storage.settings.probeIntervalMinutes} мин · Пул до ${workerPool.getLimit()} потоков (4 фида + 12 проб/цикл) · Непрерывный Топ-30.`,
+      title: 'Фоновый планировщик запущен (автономно)',
+      message: `Интервал: каждые ${storage.settings.probeIntervalMinutes} мин · Пул до ${workerPool.getLimit()} потоков (4 фида + 12 проб/цикл) · Работает даже при 0 пользователей онлайн.`,
     });
     return this.getStatus();
   }
@@ -59,6 +65,10 @@ class BackgroundScheduler {
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
+    }
+    if (this.watchdogTimer) {
+      clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
     }
     realtimeHub.pushAgentEntry({
       kind: 'action',
@@ -75,14 +85,35 @@ class BackgroundScheduler {
     this.scheduleNextTick();
   }
 
+  private ensureWatchdog() {
+    if (this.watchdogTimer) return;
+    // Self-healing supervisor runs completely independently of connected browser clients
+    this.watchdogTimer = setInterval(() => {
+      if (!this.active) return;
+      if (!this.timer && !this.runningNow) {
+        this.scheduleNextTick();
+      }
+    }, 60_000);
+  }
+
   private scheduleNextTick() {
     if (!this.active) return;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
     const mins = Math.max(1, Math.min(1440, storage.settings.probeIntervalMinutes || 10));
     const ms = mins * 60_000;
     this.nextRunAt = new Date(Date.now() + ms).toISOString();
     this.timer = setTimeout(async () => {
-      await this.runOnce('scheduled');
-      if (this.active) this.scheduleNextTick();
+      this.timer = null;
+      try {
+        await this.runOnce('scheduled');
+      } catch (err: any) {
+        this.lastError = String(err?.message || 'Unexpected scheduler tick error').slice(0, 300);
+      } finally {
+        if (this.active) this.scheduleNextTick();
+      }
     }, ms);
   }
 
@@ -203,7 +234,18 @@ class BackgroundScheduler {
       }
 
       storage.markPoolMutated();
-      const pruned = storage.settings.autoHealEnabled ? storage.pruneOfflineNodes(2400) : 0;
+      let pruned = 0;
+      if (storage.settings.autoHealEnabled) {
+        if (storage.curationPolicy.autoPruneOffline || storage.curationPolicy.autoPruneSlow) {
+          const heal = storage.pruneBadNodes({
+            removeOffline: storage.curationPolicy.autoPruneOffline,
+            maxLatencyMs: storage.curationPolicy.autoPruneSlow ? storage.curationPolicy.maxLatencyMs : null,
+            actor: 'SCHEDULER',
+          });
+          pruned += heal.totalRemoved;
+        }
+        pruned += storage.pruneOfflineNodes(2400);
+      }
       const top30 = storage.getMaterializedTop30(true);
 
       this.runsCount += 1;
